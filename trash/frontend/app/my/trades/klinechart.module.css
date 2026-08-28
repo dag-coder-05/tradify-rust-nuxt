@@ -1,0 +1,93 @@
+.card {
+  margin-bottom: 24px;
+  border-radius: 16px;
+  box-shadow: var(--customShadows-card);
+  background-color: var(--palette-background-paper);
+}
+
+.header {
+  display: flex;
+  padding: 24px 24px 16px;
+  justify-content: space-between;
+}
+
+.row {
+  gap: 8px;
+  display: flex;
+}
+
+.flex {
+  display: flex;
+}
+
+.chart {
+  width: calc(100% - 50px);
+  height: 75vh;
+}
+
+.divider {
+  margin-top: 5px;
+  margin-bottom: 5px;
+  border-style: dashed;
+  border-width: 0px 0px thin;
+  border-color: var(--palette-divider);
+}
+
+.indicator_icon {
+  margin-right: 6px;
+}
+
+.sec {
+  color: var(--palette-text-secondary);
+}
+
+.close {
+  color: var(--palette-error-main);
+}
+
+.tools {
+  margin-left: 4px;
+  margin-right: 4px;
+}
+
+.tools_button {
+  min-width: 0;
+  padding: 8px 10px;
+  border-radius: 6px;
+  transition: background-color 100ms cubic-bezier(0.4, 0, 0.2, 1) 0ms;
+}
+.tools_button:hover {
+  background-color: var(--palette-action-hover);
+}
+
+.dialog_paper {
+  border-radius: 16px;
+}
+
+.dialog_child_stack {
+  display: flex;
+  align-items: center;
+  flex-direction: row;
+  justify-content: space-between;
+}
+
+.box_switch {
+  width: 100px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.indicator {
+  background-color: transparent;
+}
+.indicator:hover {
+  background-color: rgba(255, 255, 255, 0.08);
+}
+
+.indicator_active {
+  background-color: rgba(0, 167, 111, 0.16);
+}
+.indicator_active:hover {
+  background-color: rgba(0, 167, 111, 0.32);
+}

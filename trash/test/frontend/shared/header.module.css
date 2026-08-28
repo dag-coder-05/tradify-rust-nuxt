@@ -1,0 +1,102 @@
+.appbar {
+  top: 0px;
+  z-index: 10;
+  position: sticky;
+  transition: box-shadow 300ms cubic-bezier(0.4, 0, 0.2, 1) 0ms;
+}
+
+.toolbar {
+  height: 72px;
+  display: flex;
+}
+
+.shadow {
+  box-shadow: rgba(var(--palette-shadow) / 0.08) 0px 8px 16px 0px;
+}
+
+.container {
+  width: 100%;
+  display: flex;
+  max-width: 1200px;
+  margin-left: auto;
+  margin-right: auto;
+  padding-left: 24px;
+  padding-right: 24px;
+  align-items: center;
+}
+
+.nav {
+  gap: 40px;
+  display: flex;
+  margin-right: 25px;
+}
+
+.link {
+  cursor: pointer;
+  user-select: none;
+  position: relative;
+  align-items: center;
+  display: inline-flex;
+  transition: all 200ms cubic-bezier(0.4, 0, 0.2, 1) 0ms;
+}
+
+.link:hover {
+  opacity: 0.64;
+}
+
+.active::before {
+  width: 6px;
+  opacity: 1;
+  left: -13px;
+  height: 6px;
+  content: "";
+  border-radius: 50%;
+  position: absolute;
+  background-color: #0c68e9;
+}
+
+.disable:hover::before {
+  width: 6px;
+  height: 6px;
+  left: -13px;
+  content: "";
+  opacity: 0.64;
+  border-radius: 50%;
+  position: absolute;
+  background-color: var(--palette-text-disabled);
+}
+
+.buttons {
+  gap: 12px;
+  display: flex;
+}
+
+.outlined {
+  padding: 5px 12px;
+  border: 1px solid rgba(var(--palette-grey-500Channel) / 0.32);
+}
+.outlined:hover {
+  background-color: var(--palette-action-hover);
+}
+
+.contained {
+  padding: 6px 12px;
+  color: var(--palette-background-default);
+  background-color: var(--palette-text-primary);
+  box-shadow: rgba(var(--palette-shadow) / 0.16) 0px 8px 16px 0px;
+}
+html[data-dark] .contained:hover {
+  background-color: var(--palette-grey-400);
+}
+html[data-light] .contained:hover {
+  background-color: var(--palette-grey-700);
+}
+
+@media (width < 600px) {
+  .nav {
+    display: none;
+  }
+  .toolbar {
+    height: 64px;
+  }
+}

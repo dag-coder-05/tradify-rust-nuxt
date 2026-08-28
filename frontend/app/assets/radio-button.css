@@ -1,0 +1,14 @@
+.p-radiobutton {
+  --p-radiobutton-width: 18px;
+  --p-radiobutton-height: 18px;
+  --p-radiobutton-icon-size: 8px;
+  --p-radiobutton-border-color: var(--text-secondary);
+  --p-radiobutton-checked-background: #0c68e9;
+  --p-radiobutton-icon-checked-color: var(--p-parent-background);
+  --p-radiobutton-hover-border-color: var(--text-secondary);
+  --p-radiobutton-checked-border-color: #0c68e9;
+}
+
+input[type="radio"] {
+  display: none;
+}

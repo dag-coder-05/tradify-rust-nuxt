@@ -1,0 +1,8 @@
+.p-progressbar {
+  width: 300px;
+
+  --p-progressbar-height: 6px;
+  --p-progressbar-background: light-dark(#1c252e3d, #ffffff3d);
+  --p-progressbar-border-radius: 16px;
+  --p-progressbar-value-background: var(--text-primary);
+}

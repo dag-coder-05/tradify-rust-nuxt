@@ -1,0 +1,22 @@
+.form {
+  gap: 24px;
+  display: flex;
+  margin-top: 24px;
+  flex-direction: column;
+}
+
+.adornment {
+  margin-right: -6px;
+}
+
+.note {
+  gap: 4px;
+  color: var(--palette-text-secondary);
+  display: flex;
+  margin-top: -16px;
+  margin-left: 12px;
+}
+
+.save {
+  margin-left: auto;
+}

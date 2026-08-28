@@ -1,0 +1,10 @@
+.form {
+  gap: 24px;
+  display: flex;
+  margin-top: 24px;
+  flex-direction: column;
+}
+
+.create {
+  height: 48px;
+}

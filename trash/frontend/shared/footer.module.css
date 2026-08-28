@@ -1,0 +1,21 @@
+.footer {
+  display: flex;
+  margin-top: 40px;
+  text-align: center;
+  position: relative;
+  margin-bottom: 40px;
+  justify-content: center;
+}
+
+.divider {
+  border-style: dashed;
+  border-width: 0px 0px thin;
+  border-color: var(--palette-divider);
+}
+
+.link {
+  color: var(--palette-primary-main);
+}
+.link:hover {
+  text-decoration: underline;
+}

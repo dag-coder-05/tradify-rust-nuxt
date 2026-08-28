@@ -1,0 +1,30 @@
+[workspace]
+resolver = "2"
+members = ["apps/*", "libs/*"]
+
+[workspace.dependencies]
+tracing-subscriber = { version = "*", features = ["fmt", "env-filter"] }
+deadpool-postgres = { version = "*", features = ["serde"] }
+tokio-tungstenite = { version = "*", features = ["native-tls"] }
+postgres-types = { version = "*", features = ["with-serde_json-1"] }
+tokio-postgres = "*"
+futures-util = "*"
+hmac-sha256 = "*"
+tower-http = { version = "*", features = ["cors"] }
+serde_json = "*"
+indexmap = "*"
+reqwest = { version = "*", features = ["json"] }
+dotenvy = "*"
+futures = "*"
+tracing = "*"
+chrono = "*"
+argon2 = { version = "*", features = ["std"] }
+config = "*"
+tokio = { version = "*", features = ["rt-multi-thread"] }
+serde = { version = "*", features = ["derive"] }
+bytes = "*"
+axum = "*"
+hex = "*"
+postgres-native-tls = "*"
+rust_decimal = "*"
+rust_decimal_macros = "*"

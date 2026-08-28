@@ -1,0 +1,21 @@
+.header {
+  display: flex;
+  padding: 20px 20px 16px 24px;
+  justify-content: space-between;
+}
+
+.row {
+  gap: 8px;
+  display: flex;
+}
+
+.container {
+  height: 100%;
+  display: flex;
+}
+
+.klinechart {
+  width: calc(100% - 50px);
+  height: 100%;
+  font-variant-numeric: tabular-nums;
+}

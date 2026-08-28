@@ -1,0 +1,28 @@
+.form {
+  height: 100%;
+  position: relative;
+}
+
+.grid {
+  gap: 24px;
+  display: grid;
+  grid-template-columns: repeat(2, 1fr);
+}
+
+.adornment {
+  margin-right: -6px;
+}
+
+.note {
+  gap: 4px;
+  color: var(--palette-text-secondary);
+  display: flex;
+  margin-top: 8px;
+  margin-left: 12px;
+}
+
+.save {
+  right: 0;
+  bottom: 0;
+  position: absolute;
+}

@@ -1,0 +1,15 @@
+[package]
+name = "jinja"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+tokio = { version = "1.45.1", features = ["macros", "rt-multi-thread"] }
+tokio-tungstenite = { version = "0.27.0", features = ["native-tls"] }
+reqwest = { version = "0.12.20", features = ["json"] }
+serde = { version = "1.0.219", features = ["derive"] }
+tracing-subscriber = "0.3.19"
+tokio-postgres = "0.7.13"
+futures-util = "0.3.31"
+tracing = "0.1.41"
+chrono = "0.4.41"

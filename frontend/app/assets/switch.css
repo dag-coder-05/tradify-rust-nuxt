@@ -1,0 +1,20 @@
+.p-toggleswitch {
+  --p-toggleswitch-border-radius: 30px;
+  --p-toggleswitch-width: 34px;
+  --p-toggleswitch-height: 20px;
+  --p-toggleswitch-background: #919eab7a;
+  --p-toggleswitch-handle-background: #dfe3e8;
+  --p-toggleswitch-handle-size: 14px;
+  --p-toggleswitch-handle-border-radius: 50%;
+  --p-toggleswitch-gap: 3px;
+  --p-toggleswitch-hover-background: #919eab7a;
+  --p-toggleswitch-handle-hover-background: #dfe3e8;
+  --p-toggleswitch-checked-background: #0c68e9;
+  --p-toggleswitch-handle-checked-background: #fff;
+  --p-toggleswitch-checked-hover-background: #0c68e9;
+  --p-toggleswitch-handle-checked-hover-background: #fff;
+}
+
+.p-toggleswitch-slider {
+  border: none !important;
+}

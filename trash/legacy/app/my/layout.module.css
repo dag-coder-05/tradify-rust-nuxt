@@ -1,0 +1,66 @@
+.sidebar {
+  width: 280px;
+  height: 100%;
+  display: flex;
+  position: fixed;
+  border-right: 1px solid rgba(var(--palette-grey-500Channel) / 0.08);
+  flex-direction: column;
+}
+
+.logo {
+  width: min-content;
+  margin-top: 20px;
+  margin-left: 28px;
+  margin-bottom: 10px;
+}
+
+.nav {
+  padding-left: 16px;
+  padding-right: 16px;
+}
+
+.header {
+  color: var(--palette-text-disabled);
+  font-size: 0.6875rem;
+  font-weight: 700;
+  padding-top: 16px;
+  padding-left: 12px;
+  padding-bottom: 8px;
+}
+
+.grow {
+  flex-grow: 1;
+}
+
+.help {
+  text-align: center;
+  margin-left: 40px;
+  margin-right: 40px;
+  margin-bottom: 40px;
+}
+
+.hello {
+  margin-top: 40px;
+  margin-bottom: 6px;
+}
+
+.question {
+  color: var(--palette-text-secondary);
+  margin-bottom: 20px;
+}
+
+.faq {
+  width: 64px;
+  color: var(--palette-secondary-contrastText);
+  box-shadow: var(--customShadows-secondary);
+  background-color: var(--palette-secondary-dark);
+}
+.faq:hover {
+  box-shadow: none;
+}
+
+@media (width < 1200px) {
+  .sidebar {
+    display: none;
+  }
+}

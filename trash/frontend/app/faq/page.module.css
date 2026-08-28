@@ -1,0 +1,137 @@
+.window {
+  padding-top: 60px;
+  position: relative;
+  margin-bottom: 140px;
+  padding-bottom: 60px;
+}
+
+.container {
+  width: 100%;
+  margin-left: auto;
+  margin-right: auto;
+  padding-left: 16px;
+  padding-right: 16px;
+}
+
+.overlay {
+  display: flex;
+}
+
+.overlay::before {
+  top: 0px;
+  left: 0px;
+  right: 0px;
+  bottom: 0px;
+  content: "";
+  position: absolute;
+  transform: scaleX(-1);
+  background-size: cover;
+  background-position: center center;
+  background-image: linear-gradient(
+      0deg,
+      rgba(var(--palette-background-defaultChannel) / 0.9),
+      rgba(var(--palette-background-defaultChannel) / 0.9)
+    ),
+    url(/images/faq-overlay.webp);
+}
+
+.h1 {
+  margin-top: 50px;
+  animation: translateY 0.6s ease-in-out forwards;
+}
+
+.h6 {
+  margin-top: 24px;
+  font-weight: 500;
+  color: var(--palette-text-secondary);
+  animation: translateY 0.8s ease-in-out forwards;
+}
+
+.img {
+  margin-left: 150px;
+  animation: translate-Y 0.7s ease-in-out forwards;
+}
+
+.section {
+  margin-top: 120px;
+  margin-bottom: 120px;
+}
+
+.h5 {
+  margin-bottom: 15px;
+  color: var(--palette-text-secondary);
+}
+
+.accordion {
+  border-radius: 14px;
+  background-color: transparent;
+  transition: background-color 150ms cubic-bezier(0.4, 0, 0.2, 1);
+}
+.accordion::before {
+  display: none;
+}
+.accordion:hover {
+  background-color: rgba(var(--palette-grey-500Channel) / 0.16);
+}
+
+.summary {
+  padding: 24px 20px;
+}
+
+.summary > span {
+  margin: 0;
+}
+
+.details {
+  padding: 0 20px 24px 20px;
+}
+
+.divider {
+  margin-top: 14px;
+  margin-bottom: 14px;
+  border-style: solid;
+  border-width: 0px 0px thin;
+  border-color: var(--palette-divider);
+}
+
+@media (width > 600px) {
+  .container {
+    padding-left: 24px;
+    padding-right: 24px;
+  }
+}
+@media (width > 1200px) {
+  .container {
+    max-width: 1200px;
+  }
+}
+
+@media (width < 1200px) {
+  .img {
+    display: none;
+  }
+  .text {
+    text-align: center;
+  }
+}
+
+@keyframes translateY {
+  from {
+    opacity: 0;
+    transform: translateY(50px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+@keyframes translate-Y {
+  from {
+    opacity: 0;
+    transform: translateY(-50px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}

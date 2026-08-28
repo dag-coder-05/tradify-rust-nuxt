@@ -1,0 +1,59 @@
+.window {
+  padding-top: 120px;
+  position: relative;
+  padding-bottom: 120px;
+}
+
+.section {
+  padding-top: 120px;
+  padding-bottom: 120px;
+}
+
+.container {
+  width: 100%;
+  margin-left: auto;
+  margin-right: auto;
+  padding-left: 16px;
+  padding-right: 16px;
+}
+
+.span {
+  color: var(--palette-primary-main);
+}
+
+.overlay::before {
+  top: 0px;
+  left: 0px;
+  right: 0px;
+  bottom: 0px;
+  z-index: -1;
+  content: "";
+  position: absolute;
+  background-size: cover;
+  background-attachment: fixed;
+  background-position: center center;
+  background-image: linear-gradient(
+      rgba(var(--palette-grey-900Channel) / 0.9),
+      rgba(var(--palette-grey-900Channel) / 0.9)
+    ),
+    url(/images/policy.jpg);
+}
+html[data-light] .overlay::before {
+  background-image: linear-gradient(
+      rgba(249, 250, 251, 0.35),
+      rgba(249, 250, 251, 0.35)
+    ),
+    url(/images/policy.jpg);
+}
+
+@media (width > 600px) {
+  .container {
+    padding-left: 24px;
+    padding-right: 24px;
+  }
+}
+@media (width > 1200px) {
+  .container {
+    max-width: 1200px;
+  }
+}

@@ -1,0 +1,30 @@
+[package]
+name = "backend"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+build = { path = "../../libs/build" }
+# db = { path = "../../libs/db" }
+
+tokio.workspace = true
+tokio-postgres.workspace = true
+deadpool-postgres.workspace = true
+tracing.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tower-http.workspace = true
+indexmap.workspace = true
+reqwest.workspace = true
+dotenvy.workspace = true
+futures.workspace = true
+chrono.workspace = true
+argon2.workspace = true
+config.workspace = true
+bytes.workspace = true
+axum.workspace = true
+hex.workspace = true
+hmac-sha256.workspace = true
+postgres-types.workspace = true
+rust_decimal.workspace = true
+rust_decimal_macros.workspace = true

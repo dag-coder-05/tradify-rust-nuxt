@@ -1,0 +1,64 @@
+.flex {
+  gap: 24px;
+  display: flex;
+  flex-flow: wrap;
+}
+
+.card {
+  padding: 24px;
+  display: flex;
+  align-items: center;
+  border-radius: 16px;
+  flex-direction: column;
+  box-shadow: var(--customShadows-card);
+  background-color: var(--palette-background-paper);
+}
+
+.avatar {
+  width: 126px;
+  height: 126px;
+  display: flex;
+  margin-top: 24px;
+  font-weight: 600;
+  font-size: 3.5rem;
+  user-select: none;
+  border-radius: 50%;
+  align-items: center;
+  margin-bottom: 24px;
+  justify-content: center;
+  color: var(--palette-warning-contrastText);
+  background-color: var(--palette-warning-main);
+}
+
+.stack {
+  display: grid;
+  gap: 24px 16px;
+  margin-bottom: 16px;
+  grid-template-columns: repeat(2, 1fr);
+}
+
+.sec {
+  color: var(--palette-text-secondary);
+}
+
+.dis {
+  color: var(--palette-text-disabled);
+}
+
+.note {
+  margin-bottom: 24px;
+  color: var(--palette-text-secondary);
+}
+
+.button {
+  margin-left: auto;
+  color: var(--palette-background-default);
+  background-color: var(--palette-text-primary);
+  box-shadow: rgba(var(--palette-shadow) / 0.16) 0px 8px 16px 0px;
+}
+.button:hover {
+  background-color: var(--palette-grey-700);
+}
+html[data-dark] .button:hover {
+  background-color: var(--palette-grey-400);
+}

@@ -1,0 +1,49 @@
+.item {
+  cursor: pointer;
+  border: 1px solid var(--palette-action-hover);
+  display: flex;
+  padding: 24px;
+  position: relative;
+  margin-top: 16px;
+  box-shadow: var(--customShadows-card);
+  border-radius: 16px;
+  background-color: var(--palette-background-modern);
+}
+
+.title {
+  margin-top: 7px;
+}
+
+.subtitle {
+  color: var(--palette-text-secondary);
+  margin-left: 6px;
+}
+
+.stack {
+  gap: 16px;
+  display: flex;
+  margin-top: 48px;
+  flex-direction: column;
+}
+
+.note {
+  gap: 4px;
+  color: var(--palette-text-secondary);
+  display: flex;
+  margin-top: -8px;
+  margin-left: 12px;
+}
+
+.divider {
+  width: calc(100% + 48px);
+  margin-top: 24px;
+  margin-left: -24px;
+  margin-right: -24px;
+}
+
+.actions {
+  gap: 12px;
+  display: flex;
+  margin-top: 24px;
+  justify-content: flex-end;
+}

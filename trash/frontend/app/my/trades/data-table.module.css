@@ -1,0 +1,231 @@
+.card {
+  position: relative;
+  border-radius: 16px;
+  box-shadow: var(--customShadows-card);
+  background-color: var(--palette-background-paper);
+}
+
+.h6 {
+  padding: 24px 24px 16px;
+}
+
+.datagrid {
+  border: none;
+  font-variant-numeric: tabular-nums;
+  scrollbar-color: rgba(var(--palette-text-disabledChannel) / 0.4)
+    rgba(var(--palette-text-disabledChannel) / 0.08);
+  --DataGrid-overlayHeight: 600px;
+  --unstable_DataGrid-headWeight: 600;
+  --DataGrid-rowBorderColor: transparent;
+  --DataGrid-pinnedBackground: var(--palette-background-paper);
+  --DataGrid-containerBackground: var(--palette-background-neutral);
+}
+
+.loading {
+  height: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--palette-primary-main);
+}
+
+.norows {
+  gap: 24px;
+  height: 100%;
+  display: flex;
+  align-items: center;
+  flex-direction: column;
+  justify-content: center;
+}
+
+.toolbar {
+  gap: 16px;
+  padding: 16px;
+  color: var(--palette-primary-main);
+  border-bottom: 1px dashed var(--palette-divider);
+  background-color: var(--palette-background-neutral);
+}
+
+.toolbar_button {
+  font-size: 13px;
+  padding: 4px 8px;
+  background-color: rgba(var(--palette-primary-mainChannel) / 0.12);
+}
+.toolbar_button:hover {
+  background-color: rgba(var(--palette-primary-mainChannel) / 0.24);
+}
+
+.header {
+  gap: 4px;
+  display: flex;
+  font-size: 14px;
+  font-weight: 600;
+  line-height: normal;
+  align-items: center;
+}
+
+.header_icon {
+  margin-top: 2px;
+}
+
+.symbol {
+  padding: 8px;
+  cursor: pointer;
+  user-select: none;
+  border-radius: 8px;
+  color: var(--palette-primary-main);
+  transition: background-color 50ms cubic-bezier(0.4, 0, 0.2, 1) 0ms;
+}
+.symbol:hover {
+  background-color: rgba(var(--palette-primary-mainChannel) / 0.08);
+}
+
+.active {
+  background-color: rgba(var(--palette-primary-mainChannel) / 0.16);
+}
+
+.img {
+  margin-right: 8px;
+  border-radius: 12px;
+}
+
+.option {
+  padding: 6px;
+  line-height: 1.57;
+  margin-bottom: 4px;
+  border-radius: 6px;
+  font-size: 0.875rem;
+  word-break: break-word;
+}
+.option:hover {
+  background-color: var(--palette-action-hover);
+}
+.option[aria-selected="true"] {
+  background-color: var(--palette-action-selected);
+}
+.option[aria-selected="true"]:hover {
+  background-color: var(--palette-action-hover);
+}
+
+.chip {
+  margin: 3px;
+  height: auto;
+  border-radius: 8px;
+  color: var(--palette-info-dark);
+  background-color: rgba(var(--palette-info-mainChannel) / 0.16);
+}
+html[data-dark] .chip {
+  color: var(--palette-info-light);
+}
+.chip > span {
+  padding: 4px 8px;
+  font-weight: 500;
+  white-space: normal;
+  word-break: break-word;
+}
+
+.time {
+  gap: 4px;
+  line-height: 1;
+  font-size: 0.875rem;
+  align-items: flex-end !important;
+  flex-direction: column;
+  justify-content: center;
+}
+
+.sec {
+  color: var(--palette-text-secondary);
+}
+
+.long {
+  color: var(--palette-info-main);
+}
+
+.short {
+  color: var(--palette-warning-main);
+}
+
+.duration {
+  display: flex;
+  font-size: 1rem;
+  font-weight: 600;
+  line-height: 1.33;
+  font-family: barlow;
+}
+
+.dollar::after {
+  content: "$";
+  margin-left: 3px;
+  color: var(--palette-text-secondary);
+}
+
+.separator {
+  margin-left: 4px;
+  margin-right: 4px;
+  color: var(--palette-text-secondary);
+}
+
+.timerange {
+  font-weight: 400;
+  font-family: inter;
+  font-size: 0.75rem;
+  color: var(--palette-text-secondary);
+}
+
+.price {
+  height: 26px;
+  min-width: 100px;
+  padding-top: 1px;
+  font-weight: 500;
+  border-radius: 6px;
+  font-size: 0.925rem;
+  font-family: barlow;
+}
+
+.profit {
+  color: var(--palette-success-light);
+  background-color: rgba(var(--palette-success-mainChannel) / 0.12);
+}
+html[data-light] .profit {
+  color: var(--palette-success-dark);
+}
+
+.loss {
+  color: var(--palette-error-light);
+  background-color: rgba(var(--palette-error-mainChannel) / 0.12);
+}
+html[data-light] .loss {
+  color: var(--palette-error-dark);
+}
+
+.percent_plus {
+  color: var(--palette-success-light);
+}
+html[data-light] .percent_plus {
+  color: var(--palette-success-dark);
+}
+
+.percent_minus {
+  color: var(--palette-error-light);
+}
+html[data-light] .percent_minus {
+  color: var(--palette-error-dark);
+}
+
+.dis {
+  color: var(--palette-text-disabled);
+}
+
+.divider {
+  margin-top: 2px;
+  margin-bottom: 2px;
+  border-style: solid;
+  border-width: 0px 0px thin;
+  border-color: var(--palette-divider);
+}
+
+.slider {
+  margin-top: 20px;
+  margin-left: 65px;
+  margin-right: 40px;
+}

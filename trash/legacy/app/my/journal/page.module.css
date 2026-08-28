@@ -1,0 +1,7 @@
+.card {
+  padding: 24px;
+  max-width: 860px;
+  box-shadow: var(--customShadows-card);
+  border-radius: 16px;
+  background-color: var(--palette-background-paper);
+}

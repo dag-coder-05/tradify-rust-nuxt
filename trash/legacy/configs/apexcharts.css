@@ -1,0 +1,26 @@
+.apexcharts-tooltip,
+.apexcharts-xaxistooltip {
+  border: 0px;
+  color: #fff;
+  border-radius: 12px !important;
+  backdrop-filter: blur(6px);
+  box-shadow: rgba(0, 0, 0, 0.24) 0px 0px 2px 0px,
+    rgba(0, 0, 0, 0.24) -20px 20px 40px -4px !important;
+  background-color: rgba(var(--palette-grey-900Channel) / 0.8);
+}
+
+.apexcharts-canvas .apexcharts-xaxistooltip::after,
+.apexcharts-canvas .apexcharts-xaxistooltip::before {
+  border-bottom-color: rgba(var(--palette-grey-900Channel) / 0.8);
+}
+
+.apexcharts-tooltip-title {
+  font-weight: 700;
+  text-align: center;
+  color: var(--palette-text-secondary);
+  background-color: var(--palette-background-neutral);
+}
+
+.apexcharts-tooltip-marker {
+  height: unset !important;
+}

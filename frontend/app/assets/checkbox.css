@@ -1,0 +1,14 @@
+.p-checkbox {
+  --p-checkbox-width: 17px;
+  --p-checkbox-height: 17px;
+  --p-checkbox-border-color: var(--text-secondary);
+  --p-checkbox-border-radius: 5px;
+  --p-checkbox-hover-border-color: var(--text-secondary);
+  --p-checkbox-icon-checked-color: var(--background-default);
+  --p-checkbox-checked-background: #0c68e9;
+  --p-checkbox-checked-border-color: transparent;
+  --p-checkbox-checked-hover-background: #0c68e9;
+  --p-checkbox-checked-hover-border-color: transparent;
+  --p-checkbox-icon-checked-hover-color: var(--background-default);
+  --p-checkbox-icon-size: 10px;
+}

@@ -1,0 +1,72 @@
+.MuiDataGrid-root--densityCompact .MuiDataGrid-cell {
+  align-items: center;
+  padding: 5px 0;
+  display: flex;
+}
+.MuiDataGrid-root--densityStandard .MuiDataGrid-cell {
+  align-items: center;
+  padding: 10px 0;
+  display: flex;
+}
+.MuiDataGrid-root--densityComfortable .MuiDataGrid-cell {
+  align-items: center;
+  padding: 15px 0;
+  display: flex;
+}
+
+.MuiDataGrid-columnHeaderTitle {
+  font-size: 0.875rem;
+  color: var(--palette-text-secondary);
+}
+
+.MuiDataGrid-columnHeader--pinnedLeft,
+.MuiDataGrid-columnHeader--pinnedRight {
+  background-color: var(--palette-background-neutral);
+}
+
+.MuiDataGrid-row.Mui-selected {
+  background-color: var(--palette-info-darker);
+}
+.MuiDataGrid-row.Mui-selected .MuiDataGrid-cell--pinnedLeft {
+  background-color: var(--palette-info-darker);
+}
+html[data-light] .MuiDataGrid-row.Mui-selected {
+  background-color: var(--palette-primary-lighter);
+}
+html[data-light] .MuiDataGrid-row.Mui-selected .MuiDataGrid-cell--pinnedLeft {
+  background-color: var(--palette-primary-lighter);
+}
+
+.MuiDataGrid-columnsContainer,
+.MuiDataGrid-cell {
+  border-bottom: 1px dashed var(--palette-action-disabledBackground);
+}
+
+.MuiDataGrid-withBorderColor {
+  border-color: transparent;
+}
+
+.MuiDataGrid-columnSeparator--resizing {
+  color: var(--palette-primary-main);
+}
+
+@media (hover: hover) {
+  .MuiDataGrid-row:hover:not(.Mui-selected) {
+    background-color: color-mix(
+      in srgb,
+      var(--palette-background-default),
+      rgba(from var(--palette-action-hover) r g b / 1) calc(0.08 * 100%)
+    );
+  }
+  .MuiDataGrid-row:hover:not(.Mui-selected) .MuiDataGrid-cell--pinnedLeft,
+  .MuiDataGrid-row:hover:not(.Mui-selected) .MuiDataGrid-cell--pinnedRight {
+    background-color: color-mix(
+      in srgb,
+      var(--palette-background-default),
+      rgba(from var(--palette-action-hover) r g b / 1) calc(0.08 * 100%)
+    );
+  }
+  .MuiDataGrid-columnSeparator:hover {
+    color: var(--palette-primary-main);
+  }
+}

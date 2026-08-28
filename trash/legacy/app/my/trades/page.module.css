@@ -1,0 +1,21 @@
+.card {
+  box-shadow: var(--customShadows-card);
+  border-radius: 16px;
+  margin-bottom: 24px;
+  background-color: var(--palette-background-paper);
+}
+
+.h6 {
+  display: flex;
+  padding: 18px 24px 14px;
+  align-items: center;
+}
+
+.toolbar {
+  height: 40px;
+  margin-left: auto;
+}
+
+.height {
+  height: 75vh;
+}

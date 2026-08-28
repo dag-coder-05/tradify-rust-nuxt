@@ -1,0 +1,34 @@
+.container {
+  max-width: 1200px;
+  margin-left: auto;
+  margin-right: auto;
+}
+
+.tabs {
+  margin-top: 16px;
+  margin-bottom: 40px;
+}
+
+.tabs :global(.MuiTabs-indicator) {
+  background-color: var(--palette-primary-main);
+}
+
+.tab {
+  color: var(--palette-text-secondary);
+  padding: 9px 0px;
+  min-width: 48px;
+  font-size: 0.875rem;
+  min-height: 48px;
+  font-weight: 500;
+  margin-right: 40px;
+}
+
+.icon {
+  margin-right: 8px;
+}
+
+@media (width < 600px) {
+  .tab {
+    margin-right: 24px;
+  }
+}

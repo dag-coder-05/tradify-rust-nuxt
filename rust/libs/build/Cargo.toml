@@ -1,0 +1,13 @@
+[package]
+name = "build"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+tracing-subscriber.workspace = true
+deadpool-postgres.workspace = true
+tokio-postgres.workspace = true
+dotenvy.workspace = true
+tracing.workspace = true
+chrono.workspace = true
+tokio.workspace = true

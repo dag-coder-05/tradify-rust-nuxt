@@ -1,0 +1,33 @@
+.p-popover {
+  padding: 8px;
+  backdrop-filter: blur(20px);
+  margin-block-start: 5px !important;
+
+  --p-popover-gutter: 10px;
+  --p-popover-shadow: 0 0 2px 0 var(--shadow-dropdown),
+    -20px 20px 40px -4px var(--shadow-dropdown);
+  --p-popover-background: var(--background-dropdown);
+  --p-popover-border-radius: 10px;
+}
+
+.p-popover::before {
+  --p-popover-arrow-offset: 18px;
+  --p-popover-border-color: var(--background-paper);
+}
+
+.p-popover::after {
+  display: none;
+}
+
+.menuitem {
+  width: 100%;
+  display: flex;
+  font-weight: 400;
+  align-items: center;
+}
+.menuitem:hover {
+  background-color: #919eab14;
+}
+.menuitem.selected {
+  background-color: #919eab29;
+}

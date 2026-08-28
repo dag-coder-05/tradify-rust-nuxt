@@ -1,0 +1,27 @@
+.box {
+  width: 144px;
+  height: 144px;
+  cursor: pointer;
+  border: 1px dashed rgba(var(--palette-grey-500Channel) / 20%);
+  padding: 8px;
+  margin-top: 36px;
+  border-radius: 50%;
+  margin-bottom: 24px;
+}
+
+.avatar {
+  width: 126px;
+  color: var(--palette-warning-contrastText);
+  height: 126px;
+  display: flex;
+  font-size: 3.5rem;
+  font-weight: 600;
+  align-items: center;
+  border-radius: 50%;
+  justify-content: center;
+  background-color: var(--palette-warning-main);
+}
+
+.h6 {
+  margin-bottom: 16px;
+}

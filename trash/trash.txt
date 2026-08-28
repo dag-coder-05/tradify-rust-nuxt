@@ -1,0 +1,3287 @@
+
+
+
+
+///////////////////////////
+
+
+
+use tokio::sync::mpsc::Receiver;
+use tokio::time::{ interval, Duration, Interval };
+use tokio::sync::Semaphore;
+use std::sync::Arc;
+
+use deadpool_postgres::Pool;
+use hmac_sha256::HMAC;
+use chrono::Timelike;
+use serde::Deserialize;
+
+const MAX_WEIGHT: u32 = 2400;
+const REQ_WEIGHT: u32 = 5;
+const PARALLEL_LIMIT: usize = 20;
+const WEEK_MS: i64 = 7 * 24 * 60 * 60 * 1000;
+
+#[derive(Debug, Clone, Deserialize)]
+struct Trade {
+    id: i64,
+    time: i64,
+    symbol: String,
+    qty: String,
+    price: String,
+    side: String,
+    orderId: i64,
+    realizedPnl: String,
+    commission: String,
+}
+
+pub async fn go(mut rx: Receiver<i32>, pool: Pool) {
+    println!("worker started");
+
+    let http = reqwest::Client::new();
+
+    let mut used_weight: u32 = 0;
+    let mut weight_reset = interval(Duration::from_secs(60));
+
+    loop {
+        tokio::select! {
+            _ = weight_reset.tick() => {
+                used_weight = 0;
+                let now = chrono::Local::now();
+                println!(
+                    "WEIGHT = 0 at {:02}:{:02}:{:02} {}",
+                    now.hour(),
+                    now.minute(),
+                    now.second(),
+                    now.timestamp_subsec_millis()
+                );
+            }
+
+            Some(task) = rx.recv() => {
+                // ================== НАЧАЛО ЗАДАЧИ ==================
+
+                let db = app.pool.get().await.unwrap();
+                let row = db
+                    .query_one("SELECT eid, public, secret FROM keys WHERE id = $1", &[&task])
+                    .await
+                    .unwrap();
+
+                let eid: i16 = row.get(0);
+                if eid != 0 {
+                    continue;
+                }
+
+                let public: String = row.get(1);
+                let secret: String = row.get(2);
+
+                let mut all_trades: Vec<Trade> = Vec::new();
+
+                // ---------- fromId ----------
+                acquire_weight(&mut used_weight, &mut weight_reset, REQ_WEIGHT).await;
+
+                let query = format!(
+                    "fromId=0&limit=1000&recvWindow=60000&timestamp={}",
+                    chrono::Utc::now().timestamp_millis()
+                );
+
+                let url = format!(
+                    "https://fapi.binance.com/fapi/v1/userTrades?{}&signature={}",
+                    query,
+                    hex::encode(HMAC::mac(query.as_bytes(), secret.as_bytes()))
+                );
+
+                let first: Vec<Trade> = http
+                    .get(url)
+                    .header("X-MBX-APIKEY", &public)
+                    .send().await
+                    .unwrap()
+                    .json().await
+                    .unwrap();
+
+                println!("[fromId] trades={} WEIGHT={}", first.len(), used_weight);
+                all_trades.extend(first.clone());
+
+                if first.len() < 1000 {
+                    println!("[done] total trades={}", all_trades.len());
+                    continue;
+                }
+
+                // ---------- chunks ----------
+                let last_time = first.last().unwrap().time;
+                let now = chrono::Utc::now().timestamp_millis();
+
+                let mut chunks = Vec::new();
+                let mut t = last_time;
+                while t < now {
+                    let end = (t + WEEK_MS).min(now);
+                    chunks.push((t, end));
+                    t = end;
+                }
+
+                let semaphore = Arc::new(Semaphore::new(PARALLEL_LIMIT));
+                let mut idx = 0;
+
+                while idx < chunks.len() {
+                    let can_send = ((MAX_WEIGHT - used_weight) / REQ_WEIGHT) as usize;
+                    if can_send == 0 {
+                        weight_reset.tick().await;
+                        used_weight = 0;
+                        continue;
+                    }
+
+                    let batch = chunks.iter().skip(idx).take(can_send).cloned().collect::<Vec<_>>();
+                    idx += batch.len();
+                    // used_weight += batch.len() as u32 * REQ_WEIGHT;
+
+                    let mut planned_requests = 0;
+
+                    for _ in &batch {
+                        planned_requests += 1;
+                        planned_requests += 1;
+
+                        // let mut cursor = start;
+                        // loop {
+                            // planned_requests += 1;
+                            // break;
+                        // }
+                    }
+
+                    acquire_weight(&mut used_weight, &mut weight_reset, planned_requests as u32 * REQ_WEIGHT).await;
+
+                    let mut futures = Vec::new();
+
+                    for &(start, end) in &batch {
+                        let http = http.clone();
+                        let public = public.clone();
+                        let secret = secret.clone();
+                        let sem = semaphore.clone();
+
+                        futures.push(async move {
+                            let _permit = sem.acquire().await.unwrap();
+
+                            let mut out = Vec::new();
+                            let mut cursor = start;
+
+                            // let mut planned_requests = 0;
+
+                            loop {
+                                //  planned_requests += 1; // chunk или recursive
+
+                                let trades = fetch_time_range(
+                                    &http,
+                                    &public,
+                                    &secret,
+                                    cursor,
+                                    end
+                                ).await;
+
+                                println!(
+                                    "[{}] start={} end={} trades={} WEIGHT={}",
+                                    if cursor == start { "chunk" } else { "recursive" },
+                                    cursor,
+                                    end,
+                                    trades.len(),
+                                    used_weight
+                                );
+
+                                if trades.is_empty() {
+                                    break;
+                                }
+
+                                cursor = trades.last().unwrap().time;
+                                out.extend(trades.clone());
+
+                                if trades.len() < 1000 {
+                                    break;
+                                }
+                            }
+
+                            out
+                        });
+                    }
+
+                    let results = futures::future::join_all(futures).await;
+                    for r in results {
+                        all_trades.extend(r);
+                    }
+                }
+
+                println!("[done] total trades={} WEIGHT={}", all_trades.len(), used_weight);
+                // ================== КОНЕЦ ЗАДАЧИ ==================
+            }
+        }
+    }
+}
+
+async fn fetch_time_range(
+    http: &reqwest::Client,
+    public: &str,
+    secret: &str,
+    start: i64,
+    end: i64
+) -> Vec<Trade> {
+    let query = format!(
+        "startTime={}&endTime={}&limit=1000&recvWindow=60000&timestamp={}",
+        start,
+        end,
+        chrono::Utc::now().timestamp_millis()
+    );
+
+    let url = format!(
+        "https://fapi.binance.com/fapi/v1/userTrades?{}&signature={}",
+        query,
+        hex::encode(HMAC::mac(query.as_bytes(), secret.as_bytes()))
+    );
+
+    http.get(url)
+        .header("X-MBX-APIKEY", public)
+        .send().await
+        .unwrap()
+        .json::<Vec<Trade>>().await
+        .unwrap()
+}
+
+async fn acquire_weight(used: &mut u32, reset: &mut Interval, need: u32) {
+    while *used + need > MAX_WEIGHT {
+        reset.tick().await;
+        *used = 0;
+    }
+    *used += need;
+}
+
+
+
+
+
+
+
+
+
+
+
+////////////////////////////////////////////
+
+
+
+use deadpool_postgres::Pool;
+use hmac_sha256::HMAC;
+use serde_json::to_writer_pretty;
+use tracing::{ error, info };
+use futures::{ stream::{ FuturesUnordered, StreamExt } };
+use chrono::Utc;
+use tokio::{ sync::mpsc::Receiver, time::{ Duration, interval } };
+use std::{ fs::File, io::BufWriter, collections::{ BTreeMap, HashSet } };
+use hex::encode;
+use db::tickers::TickerRegistry;
+use std::collections::HashMap;
+use std::sync::{ Arc, atomic::{ AtomicI64 } };
+
+mod binance;
+mod bybit;
+mod utils;
+
+pub async fn worker(mut rx: Receiver<i32>, pool: Pool, tickers: TickerRegistry) {
+    let mut minute = interval(Duration::from_secs(60));
+    minute.tick().await;
+
+    let http = reqwest::Client::new();
+
+    let binance_offset = Arc::new(AtomicI64::new(-1000));
+
+    tokio::spawn(binance::sync(http.clone(), binance_offset.clone()));
+
+    let mut weight: u16 = 0;
+
+    while let Some(kid) = rx.recv().await {
+        let db = app.pool.get().await.unwrap();
+
+        let row = db
+            .query_one("SELECT uid, eid, public, secret FROM keys WHERE id = $1", &[&kid]).await
+            .unwrap();
+
+        let uid: i32 = row.get(0);
+        let eid: i16 = row.get(1);
+        let public: String = row.get(2);
+        let secret: String = row.get(3);
+
+        let mut summaries: Vec<utils::Summary> = Vec::new();
+
+        let now = Utc::now().timestamp_millis();
+
+        match eid {
+            0 => {
+                binance::check(&mut weight, &mut minute, 1).await;
+
+                let query = format!(
+                    "fromId=0&limit=1000&recvWindow=60000&timestamp={}",
+                    binance::timestamp(&binance_offset)
+                );
+
+                let url = format!(
+                    "https://fapi.binance.com/fapi/v1/userTrades?{}&signature={}",
+                    query,
+                    encode(HMAC::mac(query.as_bytes(), secret.as_bytes()))
+                );
+
+                let resp = http.get(url).header("X-MBX-APIKEY", &public).send().await.unwrap();
+
+                if !resp.status().is_success() {
+                    if let Ok(err) = resp.json::<binance::Error>().await {
+                        error!("[Binance Futures] code={} msg={}", err.code, err.msg);
+                    }
+                    continue;
+                }
+
+                let mut all: Vec<binance::Trade> = resp.json().await.unwrap();
+
+                if all.is_empty() {
+                    info!("Нет трейдов по ключу {}", kid);
+
+                    db.execute(
+                        "UPDATE keys SET sync = $1 WHERE id = $2",
+                        &[&now, &kid]
+                    ).await.unwrap();
+
+                    continue;
+                }
+
+                let mut pending = Vec::new();
+
+                if all.len() == 1000 {
+                    let mut time = all.last().unwrap().time;
+
+                    while time < now {
+                        let end = (time + 7 * 24 * 60 * 60 * 1000).min(now);
+                        pending.push((time, end));
+                        time = end;
+                    }
+                }
+
+                println!("{:?}", pending);
+
+                while !pending.is_empty() {
+                    let batch = std::mem::take(&mut pending);
+
+                    binance::check(&mut weight, &mut minute, batch.len() as u16).await;
+
+                    let mut futures = FuturesUnordered::new();
+
+                    for (start, end) in batch {
+                        let public = public.clone();
+                        let secret = secret.clone();
+                        let http = http.clone();
+                        let binance_offset = binance_offset.clone();
+
+                        futures.push(async move {
+                            let query = format!(
+                                "startTime={}&endTime={}&limit=1000&timestamp={}",
+                                start,
+                                end,
+                                binance::timestamp(&binance_offset)
+                            );
+
+                            let url = format!(
+                                "https://fapi.binance.com/fapi/v1/userTrades?{}&signature={}",
+                                query,
+                                encode(HMAC::mac(query.as_bytes(), secret.as_bytes()))
+                            );
+
+                            let resp = http.get(url).header("X-MBX-APIKEY", &public).send().await?;
+
+                            let trades: Vec<binance::Trade> = resp.json().await?;
+                            Ok::<_, reqwest::Error>((start, end, trades))
+                        });
+                    }
+
+                    while let Some(res) = futures.next().await {
+                        let (_start, end, trades) = res.unwrap();
+
+                        if trades.len() == 1000 {
+                            let time = trades.last().unwrap().time;
+
+                            if time < end {
+                                pending.push((time, end));
+                            }
+                        }
+
+                        all.extend(trades);
+                    }
+                }
+
+                let mut seen = HashSet::new();
+                let mut uniq = Vec::new();
+
+                for order in all {
+                    if seen.insert(order.id) {
+                        uniq.push(order);
+                    }
+                }
+
+                uniq.sort_by(|a, b| a.time.cmp(&b.time).then(a.id.cmp(&b.id)));
+
+                to_writer_pretty(
+                    BufWriter::new(File::create("apps/backend/src/debug/orders.json").unwrap()),
+                    &uniq
+                ).unwrap();
+
+                let mut grouped: BTreeMap<String, Vec<binance::Calc>> = BTreeMap::new();
+
+                for order in uniq {
+                    grouped.entry(order.symbol.clone()).or_default().push(binance::Calc {
+                        id: order.id,
+                        symbol: order.symbol,
+                        qty: order.qty.parse().unwrap(),
+                        price: order.price.parse().unwrap(),
+                        side: order.side,
+                        order_id: order.order_id,
+                        realized_pnl: order.realized_pnl.parse().unwrap(),
+                        commission: order.commission.parse().unwrap(),
+                        time: order.time,
+                    });
+                }
+
+                let mut trades = Vec::new();
+
+                for (_, orders) in grouped {
+                    let start = orders
+                        .iter()
+                        .position(|t| t.realized_pnl == 0.0)
+                        .unwrap_or(orders.len());
+
+                    let mut counter = 0.0;
+                    let mut current = Vec::new();
+
+                    for a in &orders[start..] {
+                        let signed = a.qty * (if a.side == "BUY" { 1.0 } else { -1.0 });
+                        let next = utils::normalize(counter + signed);
+
+                        if
+                            counter != 0.0 &&
+                            next != 0.0 &&
+                            utils::sign(counter) != utils::sign(next)
+                        {
+                            let mut close = a.clone();
+                            close.qty = counter.abs();
+                            current.push(close);
+                            trades.push(std::mem::take(&mut current));
+
+                            let mut open = a.clone();
+                            open.qty = next.abs();
+                            open.realized_pnl = 0.0;
+                            open.commission = 0.0;
+                            current.push(open);
+                        } else {
+                            current.push(a.clone());
+                        }
+
+                        counter = next;
+
+                        if counter == 0.0 {
+                            trades.push(std::mem::take(&mut current));
+                        }
+                    }
+                }
+
+                for pos in &mut trades {
+                    pos.sort_by(|a, b| a.time.cmp(&b.time).then(a.id.cmp(&b.id)));
+
+                    let mut map = std::collections::HashMap::<i64, binance::Calc>::new();
+
+                    for t in pos.drain(..) {
+                        map.entry(t.order_id)
+                            .and_modify(|x| {
+                                let qty = x.qty + t.qty;
+                                x.price = (x.price * x.qty + t.price * t.qty) / qty;
+                                x.qty = qty;
+                                x.commission += t.commission;
+                                x.realized_pnl += t.realized_pnl;
+                            })
+                            .or_insert(t);
+                    }
+
+                    *pos = map.into_values().collect();
+                    pos.sort_by(|a, b| a.time.cmp(&b.time).then(a.id.cmp(&b.id)));
+                }
+
+                to_writer_pretty(
+                    BufWriter::new(File::create("apps/backend/src/debug/trades.json").unwrap()),
+                    &trades
+                ).unwrap();
+
+                summaries = trades
+                    .into_iter()
+                    .map(|pos| {
+                        let o = &pos[0];
+
+                        let signed: f64 = pos
+                            .iter()
+                            .map(|t| {
+                                if t.side == "BUY" { t.qty } else { -t.qty }
+                            })
+                            .sum();
+
+                        let is_open = utils::normalize(signed) != 0.0;
+
+                        let ot: Vec<_> = pos
+                            .iter()
+                            .filter(|t| t.side == o.side)
+                            .collect();
+
+                        let ct: Vec<_> = pos
+                            .iter()
+                            .filter(|t| t.side != o.side)
+                            .collect();
+
+                        let mut ov = 0.0;
+                        let mut oc = 0.0;
+                        let mut oq = 0.0;
+
+                        for t in &ot {
+                            ov += t.price * t.qty;
+                            oc += t.commission;
+                            oq += t.qty;
+                        }
+
+                        let mut cv = 0.0;
+                        let mut cp = 0.0;
+                        let mut cc = 0.0;
+                        let mut cq = 0.0;
+
+                        for t in &ct {
+                            cv += t.price * t.qty;
+                            cp += t.realized_pnl;
+                            cc += t.commission;
+                            cq += t.qty;
+                        }
+
+                        utils::Summary {
+                            uid,
+                            kid,
+                            eid,
+
+                            symbol: o.symbol.clone(),
+
+                            entry_time: o.time,
+
+                            exit_time: if is_open {
+                                None
+                            } else {
+                                Some(pos.last().unwrap().time)
+                            },
+
+                            long: o.side == "BUY",
+
+                            entry_price: utils::normalize(ov / oq),
+
+                            exit_price: if cq == 0.0 {
+                                None
+                            } else {
+                                Some(utils::normalize(cv / cq))
+                            },
+
+                            pnl: if is_open {
+                                0.0
+                            } else {
+                                utils::normalize(cp)
+                            },
+
+                            volume: utils::normalize(ov + cv),
+
+                            turnover: utils::normalize(oq + cq),
+
+                            commission: utils::normalize(oc + cc),
+
+                            orders: pos,
+                        }
+                    })
+                    .collect();
+
+                to_writer_pretty(
+                    BufWriter::new(File::create("apps/backend/src/debug/summaries.json").unwrap()),
+                    &summaries
+                ).unwrap();
+            }
+
+            1 => {
+                // bybit futures
+            }
+
+            2 => {
+                // okx futures
+            }
+
+            7 => {
+                binance::check(&mut weight, &mut minute, 1).await;
+
+                let query = format!(
+                    "fromId=0&limit=1000&recvWindow=60000&timestamp={}",
+                    binance::timestamp(&binance_offset)
+                );
+
+                let url = format!(
+                    "https://demo-fapi.binance.com/fapi/v1/userTrades?{}&signature={}",
+                    query,
+                    encode(HMAC::mac(query.as_bytes(), secret.as_bytes()))
+                );
+
+                let resp = http.get(url).header("X-MBX-APIKEY", &public).send().await.unwrap();
+
+                if !resp.status().is_success() {
+                    if let Ok(err) = resp.json::<binance::Error>().await {
+                        error!("[Binance Futures] code={} msg={}", err.code, err.msg);
+                    }
+                    continue;
+                }
+
+                let mut all: Vec<binance::Trade> = resp.json().await.unwrap();
+
+                if all.is_empty() {
+                    info!("Нет трейдов по ключу {}", kid);
+
+                    db.execute(
+                        "UPDATE keys SET sync = $1 WHERE id = $2",
+                        &[&now, &kid]
+                    ).await.unwrap();
+
+                    continue;
+                }
+
+                let mut pending = Vec::new();
+
+                if all.len() == 1000 {
+                    let mut time = all.last().unwrap().time;
+
+                    while time < now {
+                        let end = (time + 7 * 24 * 60 * 60 * 1000).min(now);
+                        pending.push((time, end));
+                        time = end;
+                    }
+                }
+
+                println!("{:?}", pending);
+
+                while !pending.is_empty() {
+                    let batch = std::mem::take(&mut pending);
+
+                    binance::check(&mut weight, &mut minute, batch.len() as u16).await;
+
+                    let mut futures = FuturesUnordered::new();
+
+                    for (start, end) in batch {
+                        let public = public.clone();
+                        let secret = secret.clone();
+                        let http = http.clone();
+                        let binance_offset = binance_offset.clone();
+
+                        futures.push(async move {
+                            let query = format!(
+                                "startTime={}&endTime={}&limit=1000&timestamp={}",
+                                start,
+                                end,
+                                binance::timestamp(&binance_offset)
+                            );
+
+                            let url = format!(
+                                "https://demo-fapi.binance.com/fapi/v1/userTrades?{}&signature={}",
+                                query,
+                                encode(HMAC::mac(query.as_bytes(), secret.as_bytes()))
+                            );
+
+                            let resp = http.get(url).header("X-MBX-APIKEY", &public).send().await?;
+
+                            let trades: Vec<binance::Trade> = resp.json().await?;
+                            Ok::<_, reqwest::Error>((start, end, trades))
+                        });
+                    }
+
+                    while let Some(res) = futures.next().await {
+                        let (_start, end, trades) = res.unwrap();
+
+                        if trades.len() == 1000 {
+                            let time = trades.last().unwrap().time;
+
+                            if time < end {
+                                pending.push((time, end));
+                            }
+                        }
+
+                        all.extend(trades);
+                    }
+                }
+
+                let mut seen = HashSet::new();
+                let mut uniq = Vec::new();
+
+                for order in all {
+                    if seen.insert(order.id) {
+                        uniq.push(order);
+                    }
+                }
+
+                uniq.sort_by(|a, b| a.time.cmp(&b.time).then(a.id.cmp(&b.id)));
+
+                to_writer_pretty(
+                    BufWriter::new(File::create("apps/backend/src/debug/orders.json").unwrap()),
+                    &uniq
+                ).unwrap();
+
+                let mut grouped: BTreeMap<String, Vec<binance::Calc>> = BTreeMap::new();
+
+                for order in uniq {
+                    grouped.entry(order.symbol.clone()).or_default().push(binance::Calc {
+                        id: order.id,
+                        symbol: order.symbol,
+                        qty: order.qty.parse().unwrap(),
+                        price: order.price.parse().unwrap(),
+                        side: order.side,
+                        order_id: order.order_id,
+                        realized_pnl: order.realized_pnl.parse().unwrap(),
+                        commission: order.commission.parse().unwrap(),
+                        time: order.time,
+                    });
+                }
+
+                let mut trades = Vec::new();
+
+                for (_, orders) in grouped {
+                    let start = orders
+                        .iter()
+                        .position(|t| t.realized_pnl == 0.0)
+                        .unwrap_or(orders.len());
+
+                    let mut counter = 0.0;
+                    let mut current = Vec::new();
+
+                    for a in &orders[start..] {
+                        let signed = a.qty * (if a.side == "BUY" { 1.0 } else { -1.0 });
+                        let next = utils::normalize(counter + signed);
+
+                        if
+                            counter != 0.0 &&
+                            next != 0.0 &&
+                            utils::sign(counter) != utils::sign(next)
+                        {
+                            let mut close = a.clone();
+                            close.qty = counter.abs();
+                            current.push(close);
+                            trades.push(std::mem::take(&mut current));
+
+                            let mut open = a.clone();
+                            open.qty = next.abs();
+                            open.realized_pnl = 0.0;
+                            open.commission = 0.0;
+                            current.push(open);
+                        } else {
+                            current.push(a.clone());
+                        }
+
+                        counter = next;
+
+                        if counter == 0.0 {
+                            trades.push(std::mem::take(&mut current));
+                            continue;
+                        }
+                    }
+
+                    if !current.is_empty() {
+                        trades.push(std::mem::take(&mut current));
+                    }
+                }
+
+                for pos in &mut trades {
+                    pos.sort_by(|a, b| a.time.cmp(&b.time).then(a.id.cmp(&b.id)));
+
+                    let mut map = std::collections::HashMap::<i64, binance::Calc>::new();
+
+                    for t in pos.drain(..) {
+                        map.entry(t.order_id)
+                            .and_modify(|x| {
+                                let qty = x.qty + t.qty;
+                                x.price = (x.price * x.qty + t.price * t.qty) / qty;
+                                x.qty = qty;
+                                x.commission += t.commission;
+                                x.realized_pnl += t.realized_pnl;
+                            })
+                            .or_insert(t);
+                    }
+
+                    *pos = map.into_values().collect();
+                    pos.sort_by(|a, b| a.time.cmp(&b.time).then(a.id.cmp(&b.id)));
+                }
+
+                to_writer_pretty(
+                    BufWriter::new(File::create("apps/backend/src/debug/trades.json").unwrap()),
+                    &trades
+                ).unwrap();
+
+                summaries = trades
+                    .into_iter()
+                    .map(|pos| {
+                        let o = &pos[0];
+
+                        let signed: f64 = pos
+                            .iter()
+                            .map(|t| {
+                                if t.side == "BUY" { t.qty } else { -t.qty }
+                            })
+                            .sum();
+
+                        let is_open = utils::normalize(signed) != 0.0;
+
+                        let ot: Vec<_> = pos
+                            .iter()
+                            .filter(|t| t.side == o.side)
+                            .collect();
+
+                        let ct: Vec<_> = pos
+                            .iter()
+                            .filter(|t| t.side != o.side)
+                            .collect();
+
+                        let mut ov = 0.0;
+                        let mut oc = 0.0;
+                        let mut oq = 0.0;
+
+                        for t in &ot {
+                            ov += t.price * t.qty;
+                            oc += t.commission;
+                            oq += t.qty;
+                        }
+
+                        let mut cv = 0.0;
+                        let mut cp = 0.0;
+                        let mut cc = 0.0;
+                        let mut cq = 0.0;
+
+                        for t in &ct {
+                            cv += t.price * t.qty;
+                            cp += t.realized_pnl;
+                            cc += t.commission;
+                            cq += t.qty;
+                        }
+
+                        utils::Summary {
+                            uid,
+                            kid,
+                            eid,
+
+                            symbol: o.symbol.clone(),
+
+                            entry_time: o.time,
+
+                            exit_time: if is_open {
+                                None
+                            } else {
+                                Some(pos.last().unwrap().time)
+                            },
+
+                            long: o.side == "BUY",
+
+                            entry_price: utils::normalize(ov / oq),
+
+                            exit_price: if cq == 0.0 {
+                                None
+                            } else {
+                                Some(utils::normalize(cv / cq))
+                            },
+
+                            pnl: if is_open {
+                                0.0
+                            } else {
+                                utils::normalize(cp)
+                            },
+
+                            volume: utils::normalize(ov + cv),
+
+                            turnover: utils::normalize(oq + cq),
+
+                            commission: utils::normalize(oc + cc),
+
+                            orders: pos,
+                        }
+                    })
+                    .collect();
+
+                to_writer_pretty(
+                    BufWriter::new(File::create("apps/backend/src/debug/summaries.json").unwrap()),
+                    &summaries
+                ).unwrap();
+            }
+
+            _ => {}
+        }
+
+        let mut symbol_ids = HashMap::<String, i16>::new();
+
+        for s in &summaries {
+            if !symbol_ids.contains_key(&s.symbol) {
+                let id = tickers.resolve_or_create(&s.symbol).await.unwrap();
+                symbol_ids.insert(s.symbol.clone(), id);
+            }
+
+            for o in &s.orders {
+                if !symbol_ids.contains_key(&o.symbol) {
+                    let id = tickers.resolve_or_create(&o.symbol).await.unwrap();
+                    symbol_ids.insert(o.symbol.clone(), id);
+                }
+            }
+        }
+
+        let mut uids = Vec::with_capacity(summaries.len());
+        let mut kids = Vec::with_capacity(summaries.len());
+        let mut eids = Vec::with_capacity(summaries.len());
+        let mut symbols: Vec<i16> = Vec::with_capacity(summaries.len());
+        let mut entry_times = Vec::with_capacity(summaries.len());
+        let mut exit_times: Vec<Option<i64>> = Vec::with_capacity(summaries.len());
+        let mut longs = Vec::with_capacity(summaries.len());
+        let mut entry_prices = Vec::with_capacity(summaries.len());
+        let mut exit_prices: Vec<Option<f64>> = Vec::with_capacity(summaries.len());
+        let mut pnls = Vec::with_capacity(summaries.len());
+        let mut volumes = Vec::with_capacity(summaries.len());
+        let mut turnovers = Vec::with_capacity(summaries.len());
+        let mut commissions = Vec::with_capacity(summaries.len());
+
+        for s in &summaries {
+            uids.push(s.uid);
+            kids.push(s.kid);
+            eids.push(s.eid);
+            symbols.push(*symbol_ids.get(&s.symbol).unwrap());
+            entry_times.push(s.entry_time);
+            exit_times.push(s.exit_time);
+            longs.push(s.long);
+            entry_prices.push(s.entry_price);
+            exit_prices.push(s.exit_price);
+            pnls.push(s.pnl);
+            volumes.push(s.volume);
+            turnovers.push(s.turnover);
+            commissions.push(s.commission);
+        }
+
+        let rows = db
+            .query(
+                "INSERT INTO trades (uid, kid, eid, symbol, entry_time, exit_time, long, entry_price, exit_price, pnl, volume, turnover, commission) SELECT t.uid, t.kid, t.eid, t.symbol, t.entry_time, t.exit_time, t.long, t.entry_price, t.exit_price, t.pnl, t.volume, t.turnover, t.commission FROM UNNEST($1::int4[], $2::int4[], $3::int2[], $4::int2[], $5::int8[], $6::int8[], $7::bool[], $8::float8[], $9::float8[], $10::float8[], $11::float8[], $12::float8[], $13::float8[]) AS t(uid, kid, eid, symbol, entry_time, exit_time, long, entry_price, exit_price, pnl, volume, turnover, commission) RETURNING id",
+                &[
+                    &uids,
+                    &kids,
+                    &eids,
+                    &symbols,
+                    &entry_times,
+                    &exit_times,
+                    &longs,
+                    &entry_prices,
+                    &exit_prices,
+                    &pnls,
+                    &volumes,
+                    &turnovers,
+                    &commissions,
+                ]
+            ).await
+            .unwrap();
+
+        let trade_ids: Vec<i32> = rows
+            .iter()
+            .map(|r| r.get(0))
+            .collect();
+
+        let mut order_uids = Vec::new();
+        let mut order_kids = Vec::new();
+        let mut tids = Vec::new();
+        let mut times = Vec::new();
+        let mut symbols = Vec::new();
+        let mut buys = Vec::new();
+        let mut prices = Vec::new();
+        let mut pnls = Vec::new();
+        let mut qtys = Vec::new();
+        let mut commissions = Vec::new();
+
+        for (summary, tid) in summaries.iter().zip(trade_ids.iter()) {
+            for o in &summary.orders {
+                order_uids.push(summary.uid);
+                order_kids.push(summary.kid);
+                tids.push(*tid);
+                times.push(o.time);
+                symbols.push(*symbol_ids.get(&o.symbol).unwrap());
+                buys.push(o.side == "BUY");
+                prices.push(o.price);
+                pnls.push(o.realized_pnl);
+                qtys.push(o.qty);
+                commissions.push(o.commission);
+            }
+        }
+
+        db.execute(
+            "INSERT INTO orders (uid, kid, tid, time, symbol, buy, price, pnl, qty, commission) SELECT t.uid, t.kid, t.tid, t.time, t.symbol, t.buy, t.price, t.pnl, t.qty, t.commission FROM UNNEST($1::int4[], $2::int4[], $3::int4[], $4::int8[], $5::int2[], $6::bool[], $7::float8[], $8::float8[], $9::float8[], $10::float8[]) AS t(uid, kid, tid, time, symbol, buy, price, pnl, qty, commission)",
+            &[
+                &order_uids,
+                &order_kids,
+                &tids,
+                &times,
+                &symbols,
+                &buys,
+                &prices,
+                &pnls,
+                &qtys,
+                &commissions,
+            ]
+        ).await.unwrap();
+
+        db.execute("UPDATE keys SET sync = $1 WHERE id = $2", &[&now, &kid]).await.unwrap();
+
+        info!("История трейдов по ключу {} загружена", kid);
+    }
+}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+15.05.2026 8:12
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+use deadpool_postgres::Pool;
+use hmac_sha256::HMAC;
+use serde_json::to_writer_pretty;
+use tracing::{ error, info };
+use futures::{ stream::{ FuturesUnordered, StreamExt } };
+use chrono::Utc;
+use tokio::{ sync::mpsc::Receiver };
+use std::{ fs::File, io::BufWriter, collections::{ HashSet } };
+use hex::encode;
+use std::collections::HashMap;
+
+use db::tickers::Tickers;
+
+mod utils;
+mod models;
+mod binance;
+mod bybit;
+mod okx;
+
+pub async fn worker(mut rx: Receiver<i32>, pool: Pool, tickers: Tickers) {
+    let http = reqwest::Client::new();
+
+    binance::sync(http.clone());
+
+    while let Some(kid) = rx.recv().await {
+        let db = app.pool.get().await.unwrap();
+
+        let row = db
+            .query_one("SELECT uid, eid, public, secret FROM keys WHERE id = $1", &[&kid]).await
+            .unwrap();
+
+        let uid: i32 = row.get(0);
+        let eid: i16 = row.get(1);
+        let public: String = row.get(2);
+        let secret: String = row.get(3);
+
+        let now = Utc::now().timestamp_millis();
+
+        let mut fills: Vec<models::Fill> = match eid {
+            0 => {
+                binance::acquire(1).await;
+
+                let query = format!(
+                    "fromId=0&limit=1000&recvWindow=60000&timestamp={}",
+                    binance::timestamp()
+                );
+
+                let resp = http
+                    .get(
+                        format!(
+                            "https://fapi.binance.com/fapi/v1/userTrades?{}&signature={}",
+                            query,
+                            encode(HMAC::mac(query.as_bytes(), secret.as_bytes()))
+                        )
+                    )
+                    .header("X-MBX-APIKEY", &public)
+                    .send().await
+                    .unwrap();
+
+                if !resp.status().is_success() {
+                    if let Ok(err) = resp.json::<binance::Error>().await {
+                        error!("[Binance Futures] code={} msg={}", err.code, err.msg);
+                    }
+
+                    continue;
+                }
+
+                let mut raw: Vec<binance::Trade> = resp.json().await.unwrap();
+
+                if raw.is_empty() {
+                    info!("Нет трейдов по ключу {}", kid);
+
+                    continue;
+                }
+
+                let mut pending = Vec::new();
+
+                if raw.len() == 1000 {
+                    let mut time = raw.last().unwrap().time;
+
+                    while time < now {
+                        let end = (time + 7 * 24 * 60 * 60 * 1000).min(now);
+                        pending.push((time, end));
+                        time = end;
+
+                        println!("{:?}", pending);
+
+                        while !pending.is_empty() {
+                            let batch = std::mem::take(&mut pending);
+
+                            binance::acquire(batch.len() as u16).await;
+
+                            let mut futures = FuturesUnordered::new();
+
+                            for (start, end) in batch {
+                                let public = public.clone();
+                                let secret = secret.clone();
+                                let http = http.clone();
+
+                                futures.push(async move {
+                                    let query = format!(
+                                        "startTime={}&endTime={}&limit=1000&timestamp={}",
+                                        start,
+                                        end,
+                                        binance::timestamp()
+                                    );
+
+                                    let resp = http
+                                        .get(
+                                            format!(
+                                                "https://fapi.binance.com/fapi/v1/userTrades?{}&signature={}",
+                                                query,
+                                                encode(
+                                                    HMAC::mac(query.as_bytes(), secret.as_bytes())
+                                                )
+                                            )
+                                        )
+                                        .header("X-MBX-APIKEY", &public)
+                                        .send().await?;
+
+                                    let json: Vec<binance::Trade> = resp.json().await?;
+                                    Ok::<_, reqwest::Error>((start, end, json))
+                                });
+                            }
+
+                            while let Some(res) = futures.next().await {
+                                let (_start, end, json) = res.unwrap();
+
+                                if json.len() == 1000 {
+                                    let time = json.last().unwrap().time;
+
+                                    if time < end {
+                                        pending.push((time, end));
+                                    }
+                                }
+
+                                raw.extend(json);
+                            }
+                        }
+                    }
+                }
+
+                raw.into_iter().map(binance::Trade::normalize).collect()
+            }
+
+            1 => {
+                bybit::acquire(1).await;
+
+                let resp = http
+                    .get("https://api.bybit.com/v5/execution/list?category=linear")
+                    .header(
+                        "X-BAPI-SIGN",
+                        encode(HMAC::mac("category=linear".as_bytes(), secret.as_bytes()))
+                    )
+                    .header("X-BAPI-API-KEY", &public)
+                    .header("X-BAPI-TIMESTAMP", now)
+                    .header("X-BAPI-RECV-WINDOW", 5000)
+                    .send().await
+                    .unwrap();
+
+                if !resp.status().is_success() {
+                    if let Ok(err) = resp.json::<bybit::Error>().await {
+                        error!("[Bybit Linear Futures] code={} msg={}", err.code, err.msg);
+                    }
+                    continue;
+                }
+
+                let raw: bybit::Response = resp.json().await.unwrap();
+
+                raw.result.list.into_iter().map(bybit::Trade::normalize).collect()
+            }
+
+            2 => {
+                okx::acquire(1).await;
+
+                let resp = http
+                    .get("https://api.okx.com/api/v5/trade/fills-history?instType=FUTURES")
+                    .send().await
+                    .unwrap();
+
+                if !resp.status().is_success() {
+                    if let Ok(err) = resp.json::<okx::Error>().await {
+                        error!("[OKX Futures] code={} msg={}", err.code, err.msg);
+                    }
+                    continue;
+                }
+
+                let raw: okx::Response = resp.json().await.unwrap();
+
+                raw.data.into_iter().map(okx::Trade::normalize).collect()
+            }
+
+            _ => {
+                continue;
+            }
+        };
+
+        db.execute("UPDATE keys SET sync = $1 WHERE id = $2", &[&now, &kid]).await.unwrap();
+
+        to_writer_pretty(
+            BufWriter::new(File::create("apps/backend/src/debug/fills.json").unwrap()),
+            &fills
+        ).unwrap();
+
+        let mut unique = HashSet::<String>::new();
+
+        for fill in &fills {
+            unique.insert(fill.symbol.clone());
+        }
+
+        let mut symbol_ids = HashMap::<String, i16>::new();
+
+        for symbol in unique {
+            let id = tickers.resolve_or_create(&symbol).await.unwrap();
+
+            symbol_ids.insert(symbol, id);
+        }
+
+        for fill in &mut fills {
+            fill.symbol = *symbol_ids.get(&fill.symbol).unwrap();
+        }
+
+        // let mut uniq = HashSet::new();
+        // fills.retain(|f| uniq.insert(f.id.clone()));
+        // fills.sort_by(|a, b| { a.time.cmp(&b.time).then_with(|| a.id.cmp(&b.id)) });
+
+        // let mut symbols: HashMap<i16, Vec<models::Fill>> = HashMap::new();
+
+        // for fill in fills {
+        //     symbols.entry(fill.symbol.clone()).or_default().push(fill);
+        // }
+
+        // let mut trades = Vec::<models::Trade>::new();
+        // for (_, fills) in symbols {
+        //     let mut current: Option<models::OpenTrade> = None;
+
+        //     for fill in fills {
+        //         match current.as_mut() {
+        //             None => {
+        //                 current = Some(models::OpenTrade {
+        //                     fills: vec![fill.clone()],
+        //                     long: fill.buy,
+        //                     qty: fill.qty,
+        //                     entry_time: fill.time,
+        //                     pnl: fill.pnl,
+        //                     volume: fill.price * fill.qty,
+        //                     commission: fill.commission,
+        //                     entry_cost: fill.price * fill.qty,
+        //                     exit_cost: 0.0,
+        //                 });
+        //             }
+
+        //             Some(open) => {
+        //                 let increasing = fill.buy == open.long;
+
+        //                 if increasing {
+        //                     open.qty += fill.qty;
+        //                     open.pnl += fill.pnl;
+        //                     open.commission += fill.commission;
+        //                     open.volume += fill.price * fill.qty;
+        //                     open.entry_cost += fill.price * fill.qty;
+        //                     open.fills.push(fill.clone());
+        //                 } else {
+        //                     let old_qty = open.qty;
+        //                     open.qty -= fill.qty;
+
+        //                     if open.qty > utils::EPS {
+        //                         open.pnl += fill.pnl;
+        //                         open.commission += fill.commission;
+        //                         open.volume += fill.price * fill.qty;
+        //                         open.exit_cost += fill.price * fill.qty;
+        //                         open.fills.push(fill.clone());
+        //                     } else if utils::abs(open.qty) < utils::EPS {
+        //                         open.pnl += fill.pnl;
+        //                         open.commission += fill.commission;
+        //                         open.volume += fill.price * fill.qty;
+        //                         open.exit_cost += fill.price * fill.qty;
+        //                         open.fills.push(fill.clone());
+
+        //                         let quantity = open.fills
+        //                             .iter()
+        //                             .filter(|f| f.buy == open.long)
+        //                             .map(|f| f.qty)
+        //                             .sum::<f64>();
+
+        //                         let trade = models::Trade {
+        //                             uid,
+        //                             kid,
+        //                             eid,
+        //                             symbol: fill.symbol.clone(),
+        //                             entry_time: open.entry_time,
+        //                             exit_time: fill.time,
+        //                             long: open.long,
+        //                             entry_price: utils::normalize(open.entry_cost / quantity),
+        //                             exit_price: utils::normalize(open.exit_cost / quantity),
+        //                             pnl: utils::normalize(open.pnl),
+        //                             volume: utils::normalize(open.volume),
+        //                             quantity: utils::normalize(quantity),
+        //                             commission: utils::normalize(open.commission),
+        //                         };
+
+        //                         trades.push(trade);
+        //                         current = None;
+        //                     } else {
+        //                         let closing_qty = old_qty;
+        //                         let opening_qty = fill.qty - closing_qty;
+        //                         let mut close_fill = fill.clone();
+        //                         close_fill.qty = closing_qty;
+        //                         let mut open_fill = fill.clone();
+        //                         open_fill.qty = opening_qty;
+        //                         open_fill.pnl = 0.0;
+        //                         open_fill.commission = 0.0;
+        //                         open.pnl += close_fill.pnl;
+        //                         open.commission += close_fill.commission;
+        //                         open.volume += close_fill.price * close_fill.qty;
+        //                         open.exit_cost += close_fill.price * close_fill.qty;
+        //                         open.fills.push(close_fill.clone());
+
+        //                         let quantity = open.fills
+        //                             .iter()
+        //                             .filter(|f| f.buy == open.long)
+        //                             .map(|f| f.qty)
+        //                             .sum::<f64>();
+
+        //                         let trade = models::Trade {
+        //                             uid,
+        //                             kid,
+        //                             eid,
+        //                             symbol: close_fill.symbol.clone(),
+        //                             entry_time: open.entry_time,
+        //                             exit_time: close_fill.time,
+        //                             long: open.long,
+        //                             entry_price: utils::normalize(open.entry_cost / quantity),
+        //                             exit_price: utils::normalize(open.exit_cost / quantity),
+        //                             pnl: utils::normalize(open.pnl),
+        //                             volume: utils::normalize(open.volume),
+        //                             quantity: utils::normalize(quantity),
+        //                             commission: utils::normalize(open.commission),
+        //                         };
+
+        //                         trades.push(trade);
+
+        //                         current = Some(models::OpenTrade {
+        //                             fills: vec![open_fill.clone()],
+        //                             long: open_fill.buy,
+        //                             qty: open_fill.qty,
+        //                             entry_time: open_fill.time,
+        //                             pnl: 0.0,
+        //                             volume: open_fill.price * open_fill.qty,
+        //                             commission: 0.0,
+        //                             entry_cost: open_fill.price * open_fill.qty,
+        //                             exit_cost: 0.0,
+        //                         });
+        //                     }
+        //                 }
+        //             }
+        //         }
+        //     }
+        // }
+        // trades.sort_by(|a, b| a.exit_time.cmp(&b.exit_time));
+
+        // to_writer_pretty(
+        //     BufWriter::new(File::create("apps/backend/src/debug/trades.json").unwrap()),
+        //     &trades
+        // ).unwrap();
+    }
+}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+// binance_futures.rs 27.05.2026:
+
+
+use serde::{ Deserialize, Serialize };
+use chrono::Utc;
+use tokio::{ time::{ Duration, interval } };
+use std::sync::{ atomic::{ AtomicI64, Ordering } };
+use tokio::sync::Mutex;
+use std::sync::{ LazyLock };
+
+use super::utils;
+use super::models;
+
+pub static OFFSET: LazyLock<AtomicI64> = LazyLock::new(|| { AtomicI64::new(-1000) });
+
+pub static LIMITER: LazyLock<Mutex<utils::Limiter>> = LazyLock::new(|| {
+    Mutex::new(utils::Limiter::new(2400, 5, Duration::from_secs(60)))
+});
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct Raw {
+    pub id: i64,
+    pub symbol: String,
+    pub qty: String,
+    pub price: String,
+    pub side: String,
+    #[serde(rename = "orderId")]
+    pub order_id: i64,
+    #[serde(rename = "realizedPnl")]
+    pub realized_pnl: String,
+    pub commission: String,
+    pub time: i64,
+}
+
+impl Raw {
+    pub fn normalize(self, symbol: i16) -> models::Fill {
+        models::Fill {
+            id: self.id,
+            order_id: self.order_id,
+            time: self.time,
+            symbol,
+            buy: self.side == "BUY",
+            price: self.price.parse().unwrap(),
+            pnl: self.realized_pnl.parse().unwrap(),
+            qty: self.qty.parse().unwrap(),
+            commission: self.commission.parse().unwrap(),
+        }
+    }
+}
+
+impl utils::Symbol for Raw {
+    fn symbol(&self) -> &str {
+        &self.symbol
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct Error {
+    pub code: i16,
+    pub msg: String,
+}
+
+pub fn sync(http: reqwest::Client) {
+    tokio::spawn(async move {
+        let mut timer = interval(Duration::from_secs(60));
+
+        loop {
+            timer.tick().await;
+
+            let resp = http.get("https://fapi.binance.com/fapi/v1/time").send().await;
+
+            let Ok(resp) = resp else {
+                continue;
+            };
+
+            let json = resp.json::<serde_json::Value>().await;
+
+            let Ok(json) = json else {
+                continue;
+            };
+
+            if let Some(server_time) = json["serverTime"].as_i64() {
+                let local_time = Utc::now().timestamp_millis();
+
+                OFFSET.store(server_time - local_time, Ordering::Relaxed);
+            }
+        }
+    });
+}
+
+pub async fn acquire(count: u16) {
+    LIMITER.lock().await.acquire(count).await;
+}
+
+pub fn timestamp() -> i64 {
+    Utc::now().timestamp_millis() + OFFSET.load(Ordering::Relaxed)
+}
+
+// взято из queue.rs
+
+use deadpool_postgres::Pool;
+use hmac_sha256::HMAC;
+use serde_json::to_writer_pretty;
+use tracing::{ error, info };
+use futures::{ stream::{ FuturesUnordered, StreamExt } };
+use tokio::{ sync::mpsc::Receiver };
+use std::{ fs::File, io::BufWriter, collections::{ HashSet } };
+use hex::encode;
+use std::collections::HashMap;
+use rust_decimal::Decimal;
+use rust_decimal::prelude::{ FromPrimitive, ToPrimitive };
+
+use db::tickers::Tickers;
+
+pub async fn worker(mut rx: Receiver<i32>, pool: Pool, tickers: Tickers) {
+    let http = reqwest::Client::new();
+
+    binance::sync(http.clone());
+
+    while let Some(kid) = rx.recv().await {
+        let mut db = pool.get().await.unwrap();
+
+        let row = db
+            .query_one("SELECT uid, eid, public, secret FROM keys WHERE id = $1", &[&kid]).await
+            .unwrap();
+
+        let uid: i32 = row.get(0);
+        let eid: i16 = row.get(1);
+        let public: String = row.get(2);
+        let secret: String = row.get(3);
+
+        let now = Utc::now().timestamp_millis();
+
+        let mut fills: Vec<models::Fill> = match eid {
+            0 => {
+                binance::acquire(1).await;
+
+                let query = format!(
+                    "fromId=0&limit=1000&recvWindow=60000&timestamp={}",
+                    binance::timestamp()
+                );
+
+                let resp = http
+                    .get(
+                        format!(
+                            "https://fapi.binance.com/fapi/v1/userTrades?{}&signature={}",
+                            query,
+                            encode(HMAC::mac(query.as_bytes(), secret.as_bytes()))
+                        )
+                    )
+                    .header("X-MBX-APIKEY", &public)
+                    .send().await
+                    .unwrap();
+
+                if !resp.status().is_success() {
+                    if let Ok(err) = resp.json::<binance::Error>().await {
+                        error!("[Binance Futures] code={} msg={}", err.code, err.msg);
+                    }
+
+                    continue;
+                }
+
+                let mut raws: Vec<binance::Raw> = resp.json().await.unwrap();
+
+                if raws.is_empty() {
+                    info!("Нет трейдов по ключу {}", kid);
+
+                    continue;
+                }
+
+                let mut pending = Vec::new();
+
+                if raws.len() == 1000 {
+                    let mut time = raws.last().unwrap().time;
+
+                    while time < now {
+                        let end = (time + 7 * 24 * 60 * 60 * 1000).min(now);
+                        pending.push((time, end));
+                        time = end;
+
+                        println!("{:?}", pending);
+
+                        while !pending.is_empty() {
+                            let batch = std::mem::take(&mut pending);
+
+                            binance::acquire(batch.len() as u16).await;
+
+                            let mut futures = FuturesUnordered::new();
+
+                            for (start, end) in batch {
+                                let public = public.clone();
+                                let secret = secret.clone();
+                                let http = http.clone();
+
+                                futures.push(async move {
+                                    let query = format!(
+                                        "startTime={}&endTime={}&limit=1000&timestamp={}",
+                                        start,
+                                        end,
+                                        binance::timestamp()
+                                    );
+
+                                    let resp = http
+                                        .get(
+                                            format!(
+                                                "https://fapi.binance.com/fapi/v1/userTrades?{}&signature={}",
+                                                query,
+                                                encode(
+                                                    HMAC::mac(query.as_bytes(), secret.as_bytes())
+                                                )
+                                            )
+                                        )
+                                        .header("X-MBX-APIKEY", &public)
+                                        .send().await?;
+
+                                    let json: Vec<binance::Raw> = resp.json().await?;
+                                    Ok::<_, reqwest::Error>((start, end, json))
+                                });
+                            }
+
+                            while let Some(res) = futures.next().await {
+                                let (_start, end, json) = res.unwrap();
+
+                                if json.len() == 1000 {
+                                    let time = json.last().unwrap().time;
+
+                                    if time < end {
+                                        pending.push((time, end));
+                                    }
+                                }
+
+                                raws.extend(json);
+                            }
+                        }
+                    }
+                }
+
+                utils::normalize_fills(raws, &tickers, binance::Raw::normalize).await.unwrap()
+            }
+
+            1 => {
+                bybit::acquire(1).await;
+
+                let resp = http
+                    .get("https://api.bybit.com/v5/execution/list?category=linear")
+                    .header(
+                        "X-BAPI-SIGN",
+                        encode(HMAC::mac("category=linear".as_bytes(), secret.as_bytes()))
+                    )
+                    .header("X-BAPI-API-KEY", &public)
+                    .header("X-BAPI-TIMESTAMP", now)
+                    .header("X-BAPI-RECV-WINDOW", 5000)
+                    .send().await
+                    .unwrap();
+
+                if !resp.status().is_success() {
+                    if let Ok(err) = resp.json::<bybit::Error>().await {
+                        error!("[Bybit Linear Futures] code={} msg={}", err.code, err.msg);
+                    }
+                    continue;
+                }
+
+                let raws: bybit::Response = resp.json().await.unwrap();
+
+                utils
+                    ::normalize_fills(raws.result.list, &tickers, bybit::Raw::normalize).await
+                    .unwrap()
+            }
+
+            2 => {
+                okx::acquire(1).await;
+
+                let resp = http
+                    .get("https://api.okx.com/api/v5/trade/fills-history?instType=FUTURES")
+                    .send().await
+                    .unwrap();
+
+                if !resp.status().is_success() {
+                    if let Ok(err) = resp.json::<okx::Error>().await {
+                        error!("[OKX Futures] code={} msg={}", err.code, err.msg);
+                    }
+                    continue;
+                }
+
+                let raws: okx::Response = resp.json().await.unwrap();
+
+                utils::normalize_fills(raws.data, &tickers, okx::Raw::normalize).await.unwrap()
+            }
+
+            _ => {
+                continue;
+            }
+        };
+
+        db.execute("UPDATE keys SET sync = $1 WHERE id = $2", &[&now, &kid]).await.unwrap();
+
+        to_writer_pretty(
+            BufWriter::new(File::create("apps/backend/src/debug/fills.json").unwrap()),
+            &fills
+        ).unwrap();
+
+        let mut uniq = HashSet::new();
+
+        fills.retain(|f| uniq.insert((f.symbol, f.id)));
+
+        fills.sort_by(|a, b| { a.time.cmp(&b.time).then_with(|| a.id.cmp(&b.id)) });
+
+        let mut grouped = HashMap::<i16, Vec<models::Fill>>::new();
+
+        for fill in fills.iter().cloned() {
+            grouped.entry(fill.symbol).or_default().push(fill);
+        }
+
+        let mut trades = Vec::<models::Trade>::new();
+
+        for (symbol, fills) in grouped {
+            let mut current: Option<models::OpenTrade> = None;
+
+            for fill in fills {
+                let fill_qty = Decimal::from_f64(fill.qty).unwrap();
+
+                match current.as_mut() {
+                    None => {
+                        current = Some(models::OpenTrade {
+                            fills: vec![fill.clone()],
+                            long: fill.buy,
+                            qty: fill_qty,
+                            entry_time: fill.time,
+                            pnl: fill.pnl,
+                            volume: fill.price * fill.qty,
+                            commission: fill.commission,
+                            entry_cost: fill.price * fill.qty,
+                            exit_cost: 0.0,
+                        });
+                    }
+
+                    Some(open) => {
+                        let increasing = fill.buy == open.long;
+
+                        if increasing {
+                            open.qty += fill_qty;
+                            open.pnl += fill.pnl;
+                            open.volume += fill.price * fill.qty;
+                            open.commission += fill.commission;
+                            open.entry_cost += fill.price * fill.qty;
+                            open.fills.push(fill.clone());
+                        } else {
+                            let old_qty = open.qty;
+
+                            open.qty -= fill_qty;
+
+                            if open.qty > Decimal::ZERO {
+                                open.pnl += fill.pnl;
+                                open.volume += fill.price * fill.qty;
+                                open.commission += fill.commission;
+                                open.exit_cost += fill.price * fill.qty;
+                                open.fills.push(fill.clone());
+                            } else if open.qty.is_zero() {
+                                open.pnl += fill.pnl;
+                                open.volume += fill.price * fill.qty;
+                                open.commission += fill.commission;
+                                open.exit_cost += fill.price * fill.qty;
+                                open.fills.push(fill.clone());
+
+                                let quantity = open.fills
+                                    .iter()
+                                    .filter(|f| f.buy == open.long)
+                                    .map(|f| f.qty)
+                                    .sum::<f64>();
+
+                                trades.push(models::Trade {
+                                    uid,
+                                    kid,
+                                    eid,
+                                    symbol,
+                                    entry_time: open.entry_time,
+                                    exit_time: fill.time,
+                                    long: open.long,
+                                    entry_price: utils::normalize(open.entry_cost / quantity),
+                                    exit_price: utils::normalize(open.exit_cost / quantity),
+                                    pnl: utils::normalize(open.pnl),
+                                    volume: utils::normalize(open.volume),
+                                    quantity: utils::normalize(quantity),
+                                    commission: utils::normalize(open.commission),
+                                    fills: std::mem::take(&mut open.fills),
+                                });
+
+                                current = None;
+                            } else {
+                                let closing_qty = old_qty;
+                                let opening_qty = fill_qty - closing_qty;
+
+                                let mut close_fill = fill.clone();
+
+                                close_fill.qty = closing_qty.to_f64().unwrap();
+
+                                let mut open_fill = fill.clone();
+
+                                open_fill.qty = opening_qty.to_f64().unwrap();
+
+                                open_fill.pnl = 0.0;
+                                open_fill.commission = 0.0;
+                                open.pnl += close_fill.pnl;
+                                open.volume += close_fill.price * close_fill.qty;
+                                open.commission += close_fill.commission;
+                                open.exit_cost += close_fill.price * close_fill.qty;
+                                open.fills.push(close_fill);
+
+                                let quantity = open.fills
+                                    .iter()
+                                    .filter(|f| f.buy == open.long)
+                                    .map(|f| f.qty)
+                                    .sum::<f64>();
+
+                                trades.push(models::Trade {
+                                    uid,
+                                    kid,
+                                    eid,
+                                    symbol,
+                                    entry_time: open.entry_time,
+                                    exit_time: fill.time,
+                                    long: open.long,
+                                    entry_price: utils::normalize(open.entry_cost / quantity),
+                                    exit_price: utils::normalize(open.exit_cost / quantity),
+                                    pnl: utils::normalize(open.pnl),
+                                    volume: utils::normalize(open.volume),
+                                    quantity: utils::normalize(quantity),
+                                    commission: utils::normalize(open.commission),
+                                    fills: std::mem::take(&mut open.fills),
+                                });
+
+                                current = Some(models::OpenTrade {
+                                    fills: vec![open_fill.clone()],
+                                    long: open_fill.buy,
+                                    qty: opening_qty,
+                                    entry_time: open_fill.time,
+                                    pnl: 0.0,
+                                    volume: open_fill.price * open_fill.qty,
+                                    commission: 0.0,
+                                    entry_cost: open_fill.price * open_fill.qty,
+                                    exit_cost: 0.0,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        trades.sort_by(|a, b| a.exit_time.cmp(&b.exit_time));
+
+        to_writer_pretty(
+            BufWriter::new(File::create("apps/backend/src/debug/trades.json").unwrap()),
+            &trades
+        ).unwrap();
+
+        let tx = db.transaction().await.unwrap();
+
+        let mut trade_uids = Vec::with_capacity(trades.len());
+        let mut trade_kids = Vec::with_capacity(trades.len());
+        let mut trade_eids = Vec::with_capacity(trades.len());
+        let mut trade_symbols = Vec::with_capacity(trades.len());
+        let mut entry_times = Vec::with_capacity(trades.len());
+        let mut exit_times = Vec::with_capacity(trades.len());
+        let mut longs = Vec::with_capacity(trades.len());
+        let mut entry_prices = Vec::with_capacity(trades.len());
+        let mut exit_prices = Vec::with_capacity(trades.len());
+        let mut pnls = Vec::with_capacity(trades.len());
+        let mut volumes = Vec::with_capacity(trades.len());
+        let mut quantities = Vec::with_capacity(trades.len());
+        let mut commissions = Vec::with_capacity(trades.len());
+
+        for trade in &trades {
+            trade_uids.push(trade.uid);
+            trade_kids.push(trade.kid);
+            trade_eids.push(trade.eid);
+            trade_symbols.push(trade.symbol);
+            entry_times.push(trade.entry_time);
+            exit_times.push(trade.exit_time);
+            longs.push(trade.long);
+            entry_prices.push(trade.entry_price);
+            exit_prices.push(trade.exit_price);
+            pnls.push(trade.pnl);
+            volumes.push(trade.volume);
+            quantities.push(trade.quantity);
+            commissions.push(trade.commission);
+        }
+
+        let rows = tx
+            .query(
+                "INSERT INTO trades (uid, kid, eid, symbol, entry_time, exit_time, long, entry_price, exit_price, pnl, volume, quantity, commission ) SELECT t.uid, t.kid, t.eid, t.symbol, t.entry_time, t.exit_time, t.long, t.entry_price, t.exit_price, t.pnl, t.volume, t.quantity, t.commission FROM UNNEST( $1::INT4[], $2::INT4[], $3::INT2[], $4::INT2[], $5::INT8[], $6::INT8[], $7::BOOL[], $8::FLOAT8[], $9::FLOAT8[], $10::FLOAT8[], $11::FLOAT8[], $12::FLOAT8[], $13::FLOAT8[] ) AS t( uid, kid, eid, symbol, entry_time, exit_time, long, entry_price, exit_price, pnl, volume, quantity, commission ) RETURNING id ",
+                &[
+                    &trade_uids,
+                    &trade_kids,
+                    &trade_eids,
+                    &trade_symbols,
+                    &entry_times,
+                    &exit_times,
+                    &longs,
+                    &entry_prices,
+                    &exit_prices,
+                    &pnls,
+                    &volumes,
+                    &quantities,
+                    &commissions,
+                ]
+            ).await
+            .unwrap();
+
+        let trade_ids: Vec<i32> = rows
+            .iter()
+            .map(|r| r.get(0))
+            .collect();
+
+        let mut fill_uids = Vec::new();
+        let mut fill_kids = Vec::new();
+        let mut fill_tids = Vec::new();
+        let mut fill_times = Vec::new();
+        let mut fill_symbols = Vec::new();
+        let mut fill_buys = Vec::new();
+        let mut fill_prices = Vec::new();
+        let mut fill_pnls = Vec::new();
+        let mut fill_qtys = Vec::new();
+        let mut fill_commissions = Vec::new();
+
+        for (trade, tid) in trades.iter().zip(trade_ids.iter()) {
+            for fill in &trade.fills {
+                fill_uids.push(uid);
+                fill_kids.push(kid);
+                fill_tids.push(*tid);
+                fill_times.push(fill.time);
+                fill_symbols.push(fill.symbol);
+                fill_buys.push(fill.buy);
+                fill_prices.push(fill.price);
+                fill_pnls.push(fill.pnl);
+                fill_qtys.push(fill.qty);
+                fill_commissions.push(fill.commission);
+            }
+        }
+
+        tx.execute(
+            "INSERT INTO fills (uid, kid, tid, time, symbol, buy, price, pnl, qty, commission) SELECT t.uid, t.kid, t.tid, t.time, t.symbol, t.buy, t.price, t.pnl, t.qty, t.commission FROM UNNEST( $1::INT4[], $2::INT4[], $3::INT4[], $4::INT8[], $5::INT2[], $6::BOOL[], $7::FLOAT8[], $8::FLOAT8[], $9::FLOAT8[], $10::FLOAT8[] ) AS t( uid, kid, tid, time, symbol, buy, price, pnl, qty, commission ) ",
+            &[
+                &fill_uids,
+                &fill_kids,
+                &fill_tids,
+                &fill_times,
+                &fill_symbols,
+                &fill_buys,
+                &fill_prices,
+                &fill_pnls,
+                &fill_qtys,
+                &fill_commissions,
+            ]
+        ).await.unwrap();
+
+        tx.execute("UPDATE keys SET sync = $1 WHERE id = $2", &[&now, &kid]).await.unwrap();
+
+        tx.commit().await.unwrap();
+
+        info!("История трейдов по ключу {} загружена", kid);
+    }
+}
+
+
+// utils.rs 27.05.2026
+
+
+use tokio::time::{ Duration, Interval, interval };
+
+pub struct Limiter {
+    current: u16,
+    max: u16,
+    cost: u16,
+    interval: Interval,
+}
+
+impl Limiter {
+    pub fn new(max: u16, cost: u16, window: Duration) -> Self {
+        let mut interval = interval(window);
+
+        interval.reset();
+
+        Self {
+            current: 0,
+            max,
+            cost,
+            interval,
+        }
+    }
+
+    pub async fn acquire(&mut self, count: u16) {
+        let weight = count * self.cost;
+
+        if self.current + weight >= self.max {
+            self.interval.tick().await;
+            self.current = 0;
+        }
+
+        self.current += weight;
+    }
+}
+
+#[inline]
+pub fn normalize(v: f64) -> f64 {
+    (v * 1e8).round() / 1e8
+}
+
+// #[inline]
+// pub fn abs(v: f64) -> f64 {
+//     if v < 0.0 { -v } else { v }
+// }
+
+// pub const EPS: f64 = 1e-8;
+// pub const EPS: f64 = 1e-12;
+
+use db::tickers::Tickers;
+
+type DbResult<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
+
+pub async fn normalize_fills<R, F, T>(
+    raws: Vec<R>,
+    tickers: &Tickers,
+    mut normalize: F
+)
+    -> DbResult<Vec<T>>
+    where F: FnMut(R, i16) -> T, R: Symbol
+{
+    let mut symbols = tickers.symbols().await;
+
+    let mut fills = Vec::with_capacity(raws.len());
+
+    for raw in raws {
+        let symbol = if let Some(id) = symbols.get(raw.symbol()) {
+            *id
+        } else {
+            let id = tickers.resolve_or_create(raw.symbol()).await?;
+
+            symbols.insert(raw.symbol().to_string(), id);
+
+            id
+        };
+
+        fills.push(normalize(raw, symbol));
+    }
+
+    Ok(fills)
+}
+
+pub trait Symbol {
+    fn symbol(&self) -> &str;
+}
+
+
+
+
+
+
+
+
+
+
+
+
+
+main.rs 30.05.2026
+
+use tokio_tungstenite::{ connect_async, tungstenite::Message };
+use deadpool_postgres::{ Runtime, Pool };
+use tokio_postgres::NoTls;
+use futures_util::StreamExt;
+use tracing::{ info, warn, error };
+use reqwest::Client;
+use dotenvy::dotenv;
+use serde::Deserialize;
+use std::{ collections::HashSet, env::var, sync::Arc, time::Duration };
+use tokio::{ sync::Mutex, time::sleep };
+
+use serde_json::Value;
+use db::tickers::Tickers;
+
+use logging;
+
+#[derive(Clone)]
+struct Key {
+    id: i32,
+    _uid: i32,
+    eid: i16,
+    public: String,
+    _secret: String,
+}
+
+#[derive(Clone, Copy)]
+enum Exchange {
+    BinanceFutures,
+    BinanceFuturesTestnet,
+}
+
+struct ExchangeConfig {
+    rest_url: &'static str,
+    ws_url: &'static str,
+}
+
+impl Exchange {
+    fn from_eid(eid: i16) -> Option<Self> {
+        match eid {
+            0 => Some(Self::BinanceFutures),
+            7 => Some(Self::BinanceFuturesTestnet),
+            _ => None,
+        }
+    }
+
+    fn config(&self) -> ExchangeConfig {
+        match self {
+            Self::BinanceFutures =>
+                ExchangeConfig {
+                    rest_url: "https://fapi.binance.com",
+                    ws_url: "wss://fstream.binance.com",
+                },
+
+            Self::BinanceFuturesTestnet =>
+                ExchangeConfig {
+                    rest_url: "https://demo-fapi.binance.com",
+                    ws_url: "wss://fstream.binancefuture.com",
+                },
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct ListenKeyResponse {
+    #[serde(rename = "listenKey")]
+    listen_key: String,
+}
+
+async fn fetch_all_keys(pool: &Pool) -> Result<Vec<Key>, tokio_postgres::Error> {
+    let db = app.pool.get().await.unwrap();
+
+    let rows = db.query("SELECT id, uid, eid, public, secret FROM keys", &[]).await?;
+
+    let mut keys = Vec::with_capacity(rows.len());
+
+    for row in rows {
+        keys.push(Key {
+            id: row.get("id"),
+            _uid: row.get("uid"),
+            eid: row.get("eid"),
+            public: row.get("public"),
+            _secret: row.get("secret"),
+        });
+    }
+
+    Ok(keys)
+}
+
+async fn run_ws_connection(http: Client, pool: Pool, tickers: Tickers, key: Key) {
+    let exchange = match Exchange::from_eid(key.eid) {
+        Some(exchange) => exchange,
+
+        None => {
+            error!("Unknown exchange eid={} for key {}", key.eid, key.id);
+
+            return;
+        }
+    };
+
+    let config = exchange.config();
+
+    loop {
+        info!("Creating listenKey for key {} eid {}", key.id, key.eid);
+
+        let response = match
+            http
+                .post(format!("{}/fapi/v1/listenKey", config.rest_url))
+                .header("X-MBX-APIKEY", &key.public)
+                .send().await
+        {
+            Ok(response) => response,
+
+            Err(err) => {
+                error!("ListenKey HTTP error key {}: {:?}", key.id, err);
+
+                sleep(Duration::from_secs(5)).await;
+
+                continue;
+            }
+        };
+
+        let response = match response.json::<ListenKeyResponse>().await {
+            Ok(response) => response,
+
+            Err(err) => {
+                error!("ListenKey parse error key {}: {:?}", key.id, err);
+
+                sleep(Duration::from_secs(5)).await;
+
+                continue;
+            }
+        };
+
+        let ws_url = format!("{}/ws/{}", config.ws_url, response.listen_key);
+
+        info!("Connecting websocket key {} -> {}", key.id, ws_url);
+
+        let (ws_stream, _) = match connect_async(&ws_url).await {
+            Ok(result) => result,
+
+            Err(err) => {
+                error!("WS connect error key {}: {:?}", key.id, err);
+
+                sleep(Duration::from_secs(5)).await;
+
+                continue;
+            }
+        };
+
+        info!("Websocket connected key {}", key.id);
+
+        let (_write, mut read) = ws_stream.split();
+
+        while let Some(message) = read.next().await {
+            match message {
+                Ok(Message::Text(text)) => {
+                    info!("WS {} message: {}", key.id, text);
+
+                    let value: Value = match serde_json::from_str(&text) {
+                        Ok(value) => value,
+
+                        Err(err) => {
+                            error!("WS {} json parse error: {:?}", key.id, err);
+
+                            continue;
+                        }
+                    };
+
+                    let event = value.get("e").and_then(|v| v.as_str());
+
+                    if event != Some("ORDER_TRADE_UPDATE") {
+                        continue;
+                    }
+
+                    let order = match value.get("o") {
+                        Some(order) => order,
+
+                        None => {
+                            continue;
+                        }
+                    };
+
+                    let execution_type = order.get("x").and_then(|v| v.as_str());
+
+                    if execution_type != Some("TRADE") {
+                        continue;
+                    }
+
+                    let symbol = match order.get("s").and_then(|v| v.as_str()) {
+                        Some(symbol) => symbol,
+
+                        None => {
+                            continue;
+                        }
+                    };
+
+                    let symbol = match tickers.resolve_or_create(symbol).await {
+                        Ok(symbol) => symbol,
+
+                        Err(err) => {
+                            error!("Ticker resolve error: {:?}", err);
+
+                            continue;
+                        }
+                    };
+
+                    let buy = match order.get("S").and_then(|v| v.as_str()) {
+                        Some("BUY") => true,
+                        Some("SELL") => false,
+
+                        _ => {
+                            continue;
+                        }
+                    };
+
+                    let time = match order.get("T").and_then(|v| v.as_i64()) {
+                        Some(time) => time,
+
+                        None => {
+                            continue;
+                        }
+                    };
+
+                    let price: f64 = match
+                        order
+                            .get("L")
+                            .and_then(|v| v.as_str())
+                            .and_then(|v| v.parse().ok())
+                    {
+                        Some(price) => price,
+
+                        None => {
+                            continue;
+                        }
+                    };
+
+                    let pnl: f64 = match
+                        order
+                            .get("rp")
+                            .and_then(|v| v.as_str())
+                            .and_then(|v| v.parse().ok())
+                    {
+                        Some(pnl) => pnl,
+
+                        None => {
+                            continue;
+                        }
+                    };
+
+                    let qty: f64 = match
+                        order
+                            .get("l")
+                            .and_then(|v| v.as_str())
+                            .and_then(|v| v.parse().ok())
+                    {
+                        Some(qty) => qty,
+
+                        None => {
+                            continue;
+                        }
+                    };
+
+                    let commission: f64 = match
+                        order
+                            .get("n")
+                            .and_then(|v| v.as_str())
+                            .and_then(|v| v.parse().ok())
+                    {
+                        Some(commission) => commission,
+
+                        None => 0.0,
+                    };
+
+                    let db = match pool.get().await {
+                        Ok(db) => db,
+
+                        Err(err) => {
+                            error!("DB pool error: {:?}", err);
+
+                            continue;
+                        }
+                    };
+
+                    let result = db.execute(
+                        "
+        INSERT INTO orders (
+            uid,
+            kid,
+            tid,
+            time,
+            symbol,
+            buy,
+            price,
+            pnl,
+            qty,
+            commission
+        )
+        VALUES (
+            $1,
+            $2,
+            $3,
+            $4,
+            $5,
+            $6,
+            $7,
+            $8,
+            $9,
+            $10
+        )
+        ",
+                        &[
+                            &key._uid,
+                            &key.id,
+                            &0i32,
+                            &time,
+                            &symbol,
+                            &buy,
+                            &price,
+                            &pnl,
+                            &qty,
+                            &commission,
+                        ]
+                    ).await;
+
+                    match result {
+                        Ok(_) => {
+                            info!(
+                                "Inserted order key={} symbol={} qty={} price={}",
+                                key.id,
+                                symbol,
+                                qty,
+                                price
+                            );
+                        }
+
+                        Err(err) => {
+                            error!("Insert order error: {:?}", err);
+                        }
+                    }
+                }
+
+                Ok(Message::Ping(_)) => {
+                    info!("WS {} ping", key.id);
+                }
+
+                Ok(Message::Close(frame)) => {
+                    warn!("WS {} closed: {:?}", key.id, frame);
+
+                    break;
+                }
+
+                Ok(_) => {}
+
+                Err(err) => {
+                    error!("WS {} error: {:?}", key.id, err);
+
+                    break;
+                }
+            }
+        }
+
+        warn!("Reconnect websocket key {} after 5 sec", key.id);
+
+        sleep(Duration::from_secs(5)).await;
+    }
+}
+
+async fn poll_new_keys(
+    pool: Pool,
+    http: Client,
+    tickers: Tickers,
+    active_keys: Arc<Mutex<HashSet<i32>>>
+) {
+    loop {
+        let keys = match fetch_all_keys(&pool).await {
+            Ok(keys) => keys,
+
+            Err(err) => {
+                error!("Fetch keys error: {:?}", err);
+
+                sleep(Duration::from_secs(5)).await;
+
+                continue;
+            }
+        };
+
+        for key in keys {
+            let mut active = active_keys.lock().await;
+
+            if active.contains(&key.id) {
+                continue;
+            }
+
+            info!("New key detected {} eid {}", key.id, key.eid);
+
+            active.insert(key.id);
+
+            tokio::spawn(run_ws_connection(http.clone(), pool.clone(), tickers.clone(), key));
+        }
+
+        sleep(Duration::from_secs(3)).await;
+    }
+}
+
+use tokio::sync::mpsc::Sender;
+
+#[derive(Clone)]
+pub struct Queues {
+    pub binance_futures_tx: Sender<i32>,
+    pub bybit_linear_futures_tx: Sender<i32>,
+    pub okx_futures_tx: Sender<i32>,
+    pub binance_futures_testnet_tx: Sender<i32>,
+}
+
+#[tokio::main]
+async fn main() {
+    logging::init();
+
+    dotenv().ok();
+
+    let mut cfg = deadpool_postgres::Config::new();
+
+    cfg.host = Some(var("PG_HOST").unwrap());
+    cfg.port = Some(var("PG_PORT").unwrap().parse().unwrap());
+    cfg.user = Some(var("PG_USER").unwrap());
+    cfg.password = Some(var("PG_PASSWORD").unwrap());
+    cfg.dbname = Some(var("PG_DBNAME").unwrap());
+
+    let pool = cfg.create_pool(Some(Runtime::Tokio1), NoTls).unwrap();
+
+    let http = Client::new();
+
+    let tickers = Tickers::new(pool.clone()).await.unwrap();
+
+    let (binance_futures_tx, binance_futures_rx) = mpsc::channel(1024);
+    let (bybit_linear_futures_tx, bybit_linear_futures_rx) = mpsc::channel(1024);
+    let (okx_futures_tx, okx_futures_rx) = mpsc::channel(1024);
+    let (binance_futures_testnet_tx, binance_futures_testnet_rx) = mpsc::channel(1024);
+
+    let queues = config::Queues {
+        binance_futures_tx,
+        bybit_linear_futures_tx,
+        okx_futures_tx,
+        binance_futures_testnet_tx,
+    };
+
+    tokio::spawn(core::binance_futures::worker(binance_futures_rx, app.clone()));
+    tokio::spawn(core::bybit_linear_futures::worker(bybit_linear_futures_rx, app.clone()));
+    tokio::spawn(core::okx_futures::worker(okx_futures_rx, app.clone()));
+    tokio::spawn(core::binance_futures_testnet::worker(binance_futures_testnet_rx, app.clone()));
+
+    let active_keys = Arc::new(Mutex::new(HashSet::<i32>::new()));
+
+    info!("Loading keys...");
+
+    let keys = fetch_all_keys(&pool).await.unwrap();
+
+    info!("Loaded {} keys", keys.len());
+
+    {
+        let mut active = active_keys.lock().await;
+
+        for key in &keys {
+            active.insert(key.id);
+        }
+    }
+
+    for key in keys {
+        tokio::spawn(run_ws_connection(http.clone(), pool.clone(), tickers.clone(), key));
+    }
+
+    tokio::spawn(poll_new_keys(pool.clone(), http.clone(), tickers.clone(), active_keys.clone()));
+
+    loop {
+        sleep(Duration::from_secs(3600)).await;
+    }
+}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+31.05
+
+
+use serde::{ Deserialize, Serialize };
+use chrono::Utc;
+use hmac_sha256::HMAC;
+use serde_json::to_writer_pretty;
+use tracing::{ error, info };
+use futures::{ stream::{ FuturesUnordered, StreamExt } };
+use tokio::{ sync::mpsc::Receiver };
+use std::{ fs::File, io::BufWriter, collections::{ HashSet } };
+use hex::encode;
+use std::collections::HashMap;
+use rust_decimal::Decimal;
+use rust_decimal::prelude::{ FromPrimitive, ToPrimitive };
+
+use crate::config::App;
+
+use super::models;
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct Raw {
+    pub id: i64,
+    pub symbol: String,
+    pub qty: String,
+    pub price: String,
+    pub side: String,
+    #[serde(rename = "orderId")]
+    pub order_id: i64,
+    #[serde(rename = "realizedPnl")]
+    pub realized_pnl: String,
+    pub commission: String,
+    pub time: i64,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct Error {
+    pub code: i16,
+    pub msg: String,
+}
+
+#[inline]
+pub fn normalize(v: f64) -> f64 {
+    (v * 1e8).round() / 1e8
+}
+
+pub async fn worker(app: App) {
+    while let Some(kid) = rx.recv().await {
+        let mut db = app.pool.get().await.unwrap();
+
+        let row = db
+            .query_one("SELECT uid, public, secret FROM keys WHERE id = $1", &[&kid]).await
+            .unwrap();
+
+        let uid: i32 = row.get(0);
+        let public: String = row.get(1);
+        let secret: String = row.get(2);
+
+        let now = Utc::now().timestamp_millis();
+
+        let query = format!("fromId=0&limit=1000&recvWindow=60000&timestamp={}", now);
+
+        let resp = app.http
+            .get(
+                format!(
+                    "https://fapi.binance.com/fapi/v1/userTrades?{}&signature={}",
+                    query,
+                    encode(HMAC::mac(query.as_bytes(), secret.as_bytes()))
+                )
+            )
+            .header("X-MBX-APIKEY", &public)
+            .send().await
+            .unwrap();
+
+        if !resp.status().is_success() {
+            if let Ok(err) = resp.json::<Error>().await {
+                error!("[Binance Futures] code={} msg={}", err.code, err.msg);
+            }
+
+            continue;
+        }
+
+        let mut raws: Vec<Raw> = resp.json().await.unwrap();
+
+        if raws.is_empty() {
+            info!("Нет трейдов по ключу {}", kid);
+
+            continue;
+        }
+
+        let mut pending = Vec::new();
+
+        if raws.len() == 1000 {
+            let mut time = raws.last().unwrap().time;
+
+            while time < now {
+                let end = (time + 7 * 24 * 60 * 60 * 1000).min(now);
+                pending.push((time, end));
+                time = end;
+
+                while !pending.is_empty() {
+                    let batch = std::mem::take(&mut pending);
+
+                    let mut futures = FuturesUnordered::new();
+
+                    for (start, end) in batch {
+                        let public = public.clone();
+                        let secret = secret.clone();
+                        let http = app.http.clone();
+
+                        futures.push(async move {
+                            let query = format!(
+                                "startTime={}&endTime={}&limit=1000&timestamp={}",
+                                start,
+                                end,
+                                Utc::now().timestamp_millis()
+                            );
+
+                            let resp = http
+                                .get(
+                                    format!(
+                                        "https://fapi.binance.com/fapi/v1/userTrades?{}&signature={}",
+                                        query,
+                                        encode(HMAC::mac(query.as_bytes(), secret.as_bytes()))
+                                    )
+                                )
+                                .header("X-MBX-APIKEY", &public)
+                                .send().await?;
+
+                            let json: Vec<Raw> = resp.json().await?;
+                            Ok::<_, reqwest::Error>((start, end, json))
+                        });
+                    }
+
+                    while let Some(res) = futures.next().await {
+                        let (_start, end, json) = res.unwrap();
+
+                        if json.len() == 1000 {
+                            let time = json.last().unwrap().time;
+
+                            if time < end {
+                                pending.push((time, end));
+                            }
+                        }
+
+                        raws.extend(json);
+                    }
+                }
+            }
+        }
+
+        let mut symbols = app.tickers.symbols().await;
+
+        let mut fills = Vec::with_capacity(raws.len());
+
+        for raw in raws {
+            let symbol = if let Some(id) = symbols.get(&raw.symbol) {
+                *id
+            } else {
+                let id = app.tickers.resolve_or_create(&raw.symbol).await.unwrap();
+
+                symbols.insert(raw.symbol.clone(), id);
+
+                id
+            };
+
+            fills.push(models::Fill {
+                id: raw.id,
+                order_id: raw.order_id,
+                time: raw.time,
+                symbol,
+                buy: raw.side == "BUY",
+                price: raw.price.parse().unwrap(),
+                pnl: raw.realized_pnl.parse().unwrap(),
+                qty: raw.qty.parse().unwrap(),
+                commission: raw.commission.parse().unwrap(),
+            });
+        }
+
+        db.execute("UPDATE keys SET sync = $1 WHERE id = $2", &[&now, &kid]).await.unwrap();
+
+        to_writer_pretty(
+            BufWriter::new(File::create("apps/backend/src/debug/fills.json").unwrap()),
+            &fills
+        ).unwrap();
+
+        let mut uniq = HashSet::new();
+
+        fills.retain(|f| uniq.insert((f.symbol, f.id)));
+
+        fills.sort_by(|a, b| { a.time.cmp(&b.time).then_with(|| a.id.cmp(&b.id)) });
+
+        let mut grouped = HashMap::<i16, Vec<models::Fill>>::new();
+
+        for fill in fills.iter().cloned() {
+            grouped.entry(fill.symbol).or_default().push(fill);
+        }
+
+        let mut trades = Vec::<models::Trade>::new();
+
+        for (symbol, fills) in grouped {
+            let mut current: Option<models::OpenTrade> = None;
+
+            for fill in fills {
+                let fill_qty = Decimal::from_f64(fill.qty).unwrap();
+
+                match current.as_mut() {
+                    None => {
+                        current = Some(models::OpenTrade {
+                            fills: vec![fill.clone()],
+                            long: fill.buy,
+                            qty: fill_qty,
+                            entry_time: fill.time,
+                            pnl: fill.pnl,
+                            volume: fill.price * fill.qty,
+                            commission: fill.commission,
+                            entry_cost: fill.price * fill.qty,
+                            exit_cost: 0.0,
+                        });
+                    }
+
+                    Some(open) => {
+                        let increasing = fill.buy == open.long;
+
+                        if increasing {
+                            open.qty += fill_qty;
+                            open.pnl += fill.pnl;
+                            open.volume += fill.price * fill.qty;
+                            open.commission += fill.commission;
+                            open.entry_cost += fill.price * fill.qty;
+                            open.fills.push(fill.clone());
+                        } else {
+                            let old_qty = open.qty;
+
+                            open.qty -= fill_qty;
+
+                            if open.qty > Decimal::ZERO {
+                                open.pnl += fill.pnl;
+                                open.volume += fill.price * fill.qty;
+                                open.commission += fill.commission;
+                                open.exit_cost += fill.price * fill.qty;
+                                open.fills.push(fill.clone());
+                            } else if open.qty.is_zero() {
+                                open.pnl += fill.pnl;
+                                open.volume += fill.price * fill.qty;
+                                open.commission += fill.commission;
+                                open.exit_cost += fill.price * fill.qty;
+                                open.fills.push(fill.clone());
+
+                                let quantity = open.fills
+                                    .iter()
+                                    .filter(|f| f.buy == open.long)
+                                    .map(|f| f.qty)
+                                    .sum::<f64>();
+
+                                trades.push(models::Trade {
+                                    uid,
+                                    kid,
+                                    eid: 0,
+                                    symbol,
+                                    entry_time: open.entry_time,
+                                    exit_time: fill.time,
+                                    long: open.long,
+                                    entry_price: normalize(open.entry_cost / quantity),
+                                    exit_price: normalize(open.exit_cost / quantity),
+                                    pnl: normalize(open.pnl),
+                                    volume: normalize(open.volume),
+                                    quantity: normalize(quantity),
+                                    commission: normalize(open.commission),
+                                    fills: std::mem::take(&mut open.fills),
+                                });
+
+                                current = None;
+                            } else {
+                                let closing_qty = old_qty;
+                                let opening_qty = fill_qty - closing_qty;
+
+                                let mut close_fill = fill.clone();
+
+                                close_fill.qty = closing_qty.to_f64().unwrap();
+
+                                let mut open_fill = fill.clone();
+
+                                open_fill.qty = opening_qty.to_f64().unwrap();
+
+                                open_fill.pnl = 0.0;
+                                open_fill.commission = 0.0;
+                                open.pnl += close_fill.pnl;
+                                open.volume += close_fill.price * close_fill.qty;
+                                open.commission += close_fill.commission;
+                                open.exit_cost += close_fill.price * close_fill.qty;
+                                open.fills.push(close_fill);
+
+                                let quantity = open.fills
+                                    .iter()
+                                    .filter(|f| f.buy == open.long)
+                                    .map(|f| f.qty)
+                                    .sum::<f64>();
+
+                                trades.push(models::Trade {
+                                    uid,
+                                    kid,
+                                    eid: 0,
+                                    symbol,
+                                    entry_time: open.entry_time,
+                                    exit_time: fill.time,
+                                    long: open.long,
+                                    entry_price: normalize(open.entry_cost / quantity),
+                                    exit_price: normalize(open.exit_cost / quantity),
+                                    pnl: normalize(open.pnl),
+                                    volume: normalize(open.volume),
+                                    quantity: normalize(quantity),
+                                    commission: normalize(open.commission),
+                                    fills: std::mem::take(&mut open.fills),
+                                });
+
+                                current = Some(models::OpenTrade {
+                                    fills: vec![open_fill.clone()],
+                                    long: open_fill.buy,
+                                    qty: opening_qty,
+                                    entry_time: open_fill.time,
+                                    pnl: 0.0,
+                                    volume: open_fill.price * open_fill.qty,
+                                    commission: 0.0,
+                                    entry_cost: open_fill.price * open_fill.qty,
+                                    exit_cost: 0.0,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        trades.sort_by(|a, b| a.exit_time.cmp(&b.exit_time));
+
+        to_writer_pretty(
+            BufWriter::new(File::create("apps/backend/src/debug/trades.json").unwrap()),
+            &trades
+        ).unwrap();
+
+        let tx = db.transaction().await.unwrap();
+
+        let mut trade_uids = Vec::with_capacity(trades.len());
+        let mut trade_kids = Vec::with_capacity(trades.len());
+        let mut trade_eids = Vec::with_capacity(trades.len());
+        let mut trade_symbols = Vec::with_capacity(trades.len());
+        let mut entry_times = Vec::with_capacity(trades.len());
+        let mut exit_times = Vec::with_capacity(trades.len());
+        let mut longs = Vec::with_capacity(trades.len());
+        let mut entry_prices = Vec::with_capacity(trades.len());
+        let mut exit_prices = Vec::with_capacity(trades.len());
+        let mut pnls = Vec::with_capacity(trades.len());
+        let mut volumes = Vec::with_capacity(trades.len());
+        let mut quantities = Vec::with_capacity(trades.len());
+        let mut commissions = Vec::with_capacity(trades.len());
+
+        for trade in &trades {
+            trade_uids.push(trade.uid);
+            trade_kids.push(trade.kid);
+            trade_eids.push(trade.eid);
+            trade_symbols.push(trade.symbol);
+            entry_times.push(trade.entry_time);
+            exit_times.push(trade.exit_time);
+            longs.push(trade.long);
+            entry_prices.push(trade.entry_price);
+            exit_prices.push(trade.exit_price);
+            pnls.push(trade.pnl);
+            volumes.push(trade.volume);
+            quantities.push(trade.quantity);
+            commissions.push(trade.commission);
+        }
+
+        let rows = tx
+            .query(
+                "INSERT INTO trades (uid, kid, eid, symbol, entry_time, exit_time, long, entry_price, exit_price, pnl, volume, quantity, commission ) SELECT t.uid, t.kid, t.eid, t.symbol, t.entry_time, t.exit_time, t.long, t.entry_price, t.exit_price, t.pnl, t.volume, t.quantity, t.commission FROM UNNEST( $1::INT4[], $2::INT4[], $3::INT2[], $4::INT2[], $5::INT8[], $6::INT8[], $7::BOOL[], $8::FLOAT8[], $9::FLOAT8[], $10::FLOAT8[], $11::FLOAT8[], $12::FLOAT8[], $13::FLOAT8[] ) AS t( uid, kid, eid, symbol, entry_time, exit_time, long, entry_price, exit_price, pnl, volume, quantity, commission ) RETURNING id ",
+                &[
+                    &trade_uids,
+                    &trade_kids,
+                    &trade_eids,
+                    &trade_symbols,
+                    &entry_times,
+                    &exit_times,
+                    &longs,
+                    &entry_prices,
+                    &exit_prices,
+                    &pnls,
+                    &volumes,
+                    &quantities,
+                    &commissions,
+                ]
+            ).await
+            .unwrap();
+
+        let trade_ids: Vec<i32> = rows
+            .iter()
+            .map(|r| r.get(0))
+            .collect();
+
+        let mut fill_uids = Vec::new();
+        let mut fill_kids = Vec::new();
+        let mut fill_tids = Vec::new();
+        let mut fill_times = Vec::new();
+        let mut fill_symbols = Vec::new();
+        let mut fill_buys = Vec::new();
+        let mut fill_prices = Vec::new();
+        let mut fill_pnls = Vec::new();
+        let mut fill_qtys = Vec::new();
+        let mut fill_commissions = Vec::new();
+
+        for (trade, tid) in trades.iter().zip(trade_ids.iter()) {
+            for fill in &trade.fills {
+                fill_uids.push(uid);
+                fill_kids.push(kid);
+                fill_tids.push(*tid);
+                fill_times.push(fill.time);
+                fill_symbols.push(fill.symbol);
+                fill_buys.push(fill.buy);
+                fill_prices.push(fill.price);
+                fill_pnls.push(fill.pnl);
+                fill_qtys.push(fill.qty);
+                fill_commissions.push(fill.commission);
+            }
+        }
+
+        tx.execute(
+            "INSERT INTO fills (uid, kid, tid, time, symbol, buy, price, pnl, qty, commission) SELECT t.uid, t.kid, t.tid, t.time, t.symbol, t.buy, t.price, t.pnl, t.qty, t.commission FROM UNNEST( $1::INT4[], $2::INT4[], $3::INT4[], $4::INT8[], $5::INT2[], $6::BOOL[], $7::FLOAT8[], $8::FLOAT8[], $9::FLOAT8[], $10::FLOAT8[] ) AS t( uid, kid, tid, time, symbol, buy, price, pnl, qty, commission ) ",
+            &[
+                &fill_uids,
+                &fill_kids,
+                &fill_tids,
+                &fill_times,
+                &fill_symbols,
+                &fill_buys,
+                &fill_prices,
+                &fill_pnls,
+                &fill_qtys,
+                &fill_commissions,
+            ]
+        ).await.unwrap();
+
+        tx.execute("UPDATE keys SET sync = $1 WHERE id = $2", &[&now, &kid]).await.unwrap();
+
+        tx.commit().await.unwrap();
+
+        info!("История трейдов по ключу {} загружена", kid);
+    }
+}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+// #[derive(Debug, Clone, Deserialize, Serialize)]
+// pub struct Raw {
+//     pub id: i64,
+//     pub symbol: String,
+//     pub qty: String,
+//     pub price: String,
+//     pub side: String,
+//     #[serde(rename = "orderId")]
+//     pub order_id: i64,
+//     #[serde(rename = "realizedPnl")]
+//     pub realized_pnl: String,
+//     pub commission: String,
+//     pub time: i64,
+// }
+
+// #[derive(Debug, Deserialize)]
+// pub struct Error {
+//     pub code: i16,
+//     pub msg: String,
+// }
+
+// #[inline]
+// pub fn normalize(v: f64) -> f64 {
+//     (v * 1e8).round() / 1e8
+// }
+
+// #[derive(Debug, Clone, Serialize, Deserialize)]
+// pub struct Fill {
+//     pub id: i64,
+//     pub order_id: i64,
+//     pub time: i64,
+//     pub symbol: String,
+//     pub buy: bool,
+//     pub price: f64,
+//     pub pnl: f64,
+//     pub qty: f64,
+//     pub commission: f64,
+// }
+
+// #[derive(Debug, Serialize)]
+// pub struct Trade {
+//     pub uid: i32,
+//     pub kid: i32,
+//     pub eid: i16,
+//     pub symbol: i16,
+//     pub entry_time: i64,
+//     pub exit_time: i64,
+//     pub long: bool,
+//     pub entry_price: f64,
+//     pub exit_price: f64,
+//     pub pnl: f64,
+//     pub volume: f64,
+//     pub quantity: f64,
+//     pub commission: f64,
+//     pub fills: Vec<Fill>,
+// }
+
+// #[derive(Clone)]
+// pub struct Open {
+//     pub fills: Vec<Fill>,
+//     pub long: bool,
+//     pub qty: Decimal,
+//     pub entry_time: i64,
+//     pub pnl: f64,
+//     pub volume: f64,
+//     pub commission: f64,
+//     pub entry_cost: f64,
+//     pub exit_cost: f64,
+// }
+
+// let db = app.pool.get().await.unwrap();
+
+// let rows = db
+//     .query(
+//         "SELECT id, uid, eid, public, secret, phrase, sync, load, balance FROM keys WHERE load = 0",
+//         &[]
+//     ).await
+//     .unwrap();
+
+// for row in rows {
+//     let id: i32 = row.get("id");
+//     let uid: i32 = row.get("uid");
+//     let eid: i16 = row.get("eid");
+//     let public: String = row.get("public");
+//     let secret: String = row.get("secret");
+//     let _phrase: Option<String> = row.get("phrase");
+//     let sync: i64 = row.get("sync");
+//     let load: i16 = row.get("load");
+//     let balance: f64 = row.get("balance");
+
+//     info!(
+//         "KEY: id={}, uid={}, eid={}, sync={}, load={}, balance={}",
+//         id,
+//         uid,
+//         eid,
+//         sync,
+//         load,
+//         balance
+//     );
+
+//     let now = Utc::now().timestamp_millis();
+
+//     let query = format!("fromId=0&limit=1000&recvWindow=60000&timestamp={}", now);
+
+//     let resp = app.http
+//         .get(
+//             format!(
+//                 "https://fapi.binance.com/fapi/v1/userTrades?{}&signature={}",
+//                 query,
+//                 encode(HMAC::mac(query.as_bytes(), secret.as_bytes()))
+//             )
+//         )
+//         .header("X-MBX-APIKEY", &public)
+//         .send().await
+//         .unwrap();
+
+//     warn!("[{}] fromId=0", id);
+
+//     if !resp.status().is_success() {
+//         if let Ok(err) = resp.json::<Error>().await {
+//             error!("[Binance Futures] code={} msg={}", err.code, err.msg);
+//         }
+//         continue;
+//     }
+
+//     let mut raws: Vec<Raw> = resp.json().await.unwrap();
+
+//     if raws.len() == 1000 {
+//         let mut pending = Vec::new();
+
+//         let mut last_raw_time = raws.last().unwrap().time;
+
+//         while last_raw_time < now {
+//             let end = (last_raw_time + 7 * 24 * 60 * 60 * 1000).min(now);
+//             pending.push((last_raw_time, end));
+//             last_raw_time = end;
+
+//             while !pending.is_empty() {
+//                 let batch = std::mem::take(&mut pending);
+
+//                 let mut futures = FuturesUnordered::new();
+
+//                 for (start, end) in batch {
+//                     let public = public.clone();
+//                     let secret = secret.clone();
+//                     let http = app.http.clone();
+
+//                     futures.push(async move {
+//                         let query = format!(
+//                             "startTime={}&endTime={}&limit=1000&timestamp={}",
+//                             start,
+//                             end,
+//                             Utc::now().timestamp_millis()
+//                         );
+
+//                         let resp = http
+//                             .get(
+//                                 format!(
+//                                     "https://fapi.binance.com/fapi/v1/userTrades?{}&signature={}",
+//                                     query,
+//                                     encode(HMAC::mac(query.as_bytes(), secret.as_bytes()))
+//                                 )
+//                             )
+//                             .header("X-MBX-APIKEY", &public)
+//                             .send().await?;
+
+//                         warn!("[{}] batch", id);
+
+//                         let json: Vec<Raw> = resp.json().await?;
+//                         Ok::<_, reqwest::Error>((start, end, json))
+//                     });
+//                 }
+
+//                 while let Some(res) = futures.next().await {
+//                     let (_start, end, json) = res.unwrap();
+
+//                     if json.len() == 1000 {
+//                         let time = json.last().unwrap().time;
+
+//                         if time < end {
+//                             pending.push((time, end));
+//                         }
+//                     }
+
+//                     raws.extend(json);
+//                 }
+//             }
+//         }
+//     }
+// }
